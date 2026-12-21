@@ -12,6 +12,7 @@ import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { AskToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/ask";
+import { submitForm } from "./auto-review/harness";
 
 const TEST_MODEL = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 const ASK_ID = "ask-call-1";
@@ -44,7 +45,7 @@ function createTestSession(options: { extensionRunner?: ExtensionRunner; obfusca
 		}),
 		sessionManager: SessionManager.inMemory(),
 		settings: Settings.isolated(),
-		modelRegistry: {} as never,
+		modelRegistry: { getAvailable: () => [], hasConfiguredAuth: () => false } as never,
 		...options,
 	});
 	sessions.push(session);
@@ -121,6 +122,32 @@ function seedRead(sm: SessionManager): string {
 }
 
 describe("AgentSession tree navigation onto an ask toolResult", () => {
+	it.each(["submitted", "timeout", "untrusted"])("replaces the old permission on a %s re-answer", async kind => {
+		const { session, sm } = createTestSession();
+		session.setApprovalMode("auto-review");
+		sm.appendMessage(userMsg("Choose a deploy target."));
+		sm.appendMessage(toolCallMsg(ASK_CALL));
+		await submitForm(sm, ASK_ID, ORIGINAL_HTML, { data: { deploy_target: "staging" } });
+		sm.appendCustomEntry("tool_execution_end", { toolCallId: ASK_ID });
+		const original = sm.appendMessage(toolResultMsg(ASK_ID, "ask", "staging", answer("staging").details));
+		expect(session.autoReviewDelegation()?.userAnswers).toContain("staging");
+
+		const reanswer =
+			kind === "untrusted"
+				? answer("production")
+				: await submitForm(undefined, "tree-reanswer", ORIGINAL_HTML, {
+						data: { deploy_target: "production" },
+						timedOut: kind === "timeout",
+					});
+		await session.navigateTree(original, { allowAskReopen: true, reanswerAskResult: reanswer });
+		const answers = session.autoReviewDelegation()?.userAnswers;
+		expect(answers).not.toContain("staging");
+		if (kind === "submitted") expect(answers).toContain("production");
+		else expect(answers).toBe("");
+		sm.branch(original);
+		expect(session.autoReviewDelegation()?.userAnswers).toContain("staging");
+	});
+
 	it.each<[string, SeedOptions]>([
 		["is the toolResult's direct parent", {}],
 		// One assistant turn can emit another tool call first; its toolResult becomes the ask result's parent.

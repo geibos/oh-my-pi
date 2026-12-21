@@ -415,7 +415,7 @@ it.each(["terminal", "Tern"])("shows the handoff reason once at the start of a l
 	const guestUi = createInteractiveModeContext();
 	if (face === "Tern") setNative(guestUi.shell, true);
 	const guestController = new ExtensionUiController(guestUi);
-	const term = attachTerminal(guestUi);
+	const term = attachTerminal(guestUi, { columns: 52, rows: 16 });
 	const guest = new CollabGuestLink(
 		guestContext({ showHookSelector: guestController.showHookSelector.bind(guestController) }),
 	);
@@ -426,7 +426,7 @@ it.each(["terminal", "Tern"])("shows the handoff reason once at the start of a l
 			{
 				full: `Allow tool: write\nPath: notes.txt\n${"Pending content\n".repeat(30)}End of content`,
 				compact: "Allow tool: write\nPath: notes.txt · Pending content…",
-				review: "The destination needs a human check.",
+				review: `The destination\nneeds a human check. Confirm ${"prod-catalogue-europe.internal ".repeat(10)}End of review.`,
 			},
 			{ signal: abort.signal },
 		);
@@ -437,9 +437,18 @@ it.each(["terminal", "Tern"])("shows the handoff reason once at the start of a l
 				? JSON.stringify(describeTree(guestUi.hookSelector!.node, corpusEnvironment("dark")))
 				: term.screen().join("\n");
 		const reviewer = "Reviewer: The destination needs a human check.";
-		expect(screen.split(reviewer)).toHaveLength(2);
-		expect(screen).toContain("Path: notes.txt");
-		expect(screen.indexOf(reviewer)).toBeLessThan(screen.indexOf("Path: notes.txt"));
+		expect(screen.split("The destination")).toHaveLength(2);
+		expect(screen).toContain(reviewer);
+		let details = screen;
+		if (face === "terminal") {
+			term.press("pageDown");
+			const nextPage = term.screen().join("\n");
+			expect(nextPage).toContain("Pending content");
+			expect(nextPage).not.toContain(reviewer);
+			details += `\n${nextPage}`;
+		}
+		expect(details).toContain("End of review.");
+		expect(details.indexOf(reviewer)).toBeLessThan(details.indexOf("Path: notes.txt"));
 		term.press("enter");
 		expect(await pending).toBe("once");
 	} finally {

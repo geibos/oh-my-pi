@@ -30,6 +30,7 @@ export type ModelRole =
 	| "task"
 	| "advisor"
 	| "widget"
+	| "autoReview"
 	| "image"
 	| "web"
 	| "speech"
@@ -48,6 +49,7 @@ export const MODEL_ROLE_IDS: ModelRole[] = [
 	"task",
 	"advisor",
 	"widget",
+	"autoReview",
 	"image",
 	"web",
 	"speech",
@@ -67,6 +69,7 @@ export const CHAT_MODEL_ROLE_IDS: ModelRole[] = [
 	"task",
 	"advisor",
 	"widget",
+	"autoReview",
 ];
 
 export const KIND_ROLE_IDS: ModelRole[] = ["image", "web", "speech", "dictation", "judge"];

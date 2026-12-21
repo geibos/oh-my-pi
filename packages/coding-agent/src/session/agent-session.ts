@@ -143,6 +143,14 @@ import { writeArchive } from "@oh-my-pi/pi-utils/ar";
 import { flattenRichText, type RichText, type RichTextPart } from "@oh-my-pi/pi-wire";
 import { frameDataBytesBudget, readerIncludesThinking } from "@oh-my-pi/snapcompact";
 import type { AdvisorConfig } from "../advisor/advisor-config-types";
+import type { AutoReviewDelegation } from "../auto-review/context";
+import { AutoReviewController } from "../auto-review/controller";
+import { createAutoReviewModel } from "../auto-review/model";
+import {
+	AUTO_REVIEW_APPROVAL_MESSAGE_TYPE,
+	type AutoReviewApprovalDetails,
+	type AutoReviewStateView,
+} from "../auto-review/types";
 import {
 	expandUnwrappedPastes,
 	type MentionChipHost,
@@ -323,9 +331,10 @@ import {
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { isAttachmentOnlyTitleInput, isLowSignalTitleInput } from "../tiny/text";
 import type { ImageAttachmentEntry, ToolSession } from "../tools";
-import { resolveApproval } from "../tools/approval";
-import { type AskToolDetails } from "../tools/details/ask";
-import { recoverAskHtml } from "../tools/ask";
+import { type ApprovalMode, resolveApproval, resolveApprovalFromContext } from "../tools/approval";
+import { ASK_SUBMISSION, type AskToolDetails } from "../tools/details/ask";
+import { recoverAskHtml, takeAskReanswer } from "../tools/ask";
+import { deepWalkStrings } from "../secrets/placeholder-scan";
 import {
 	armIdleCloseForOwner,
 	cancelIdleCloseForOwner,
@@ -461,6 +470,7 @@ import {
 	isSuccessfulCheckpointEntry,
 	semanticToolResult,
 } from "./checkpoint-entries";
+import { requestPermissionWithSteering } from "./acp-permission-steering";
 import { createAcpToolApprovals } from "./acp-tool-approvals";
 import type { ClientBridge } from "./client-bridge";
 import {
@@ -641,6 +651,7 @@ import {
 	type SamplingParameter,
 	type SessionEntry,
 	type SessionForkTrigger,
+	type SessionHeader,
 	type SessionMessageEntry,
 } from "./session-entries";
 import {
@@ -812,7 +823,7 @@ import {
 	cfgTodoBackend,
 	cfgTodoEnabled,
 	NATIVE_TODO_BACKEND,
-	cfgToolsApproval,
+	cfgToolsApprovalMode,
 } from "../tools/settings";
 import { cfgTtsrJudge } from "../export/ttsr-settings";
 
@@ -1312,6 +1323,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly allowRestrictedExtensionTools: boolean;
 	/** Session-start policy, independent of the selected project memory backend. */
 	readonly memoryEnabled: boolean;
+	/** `--auto-approve`: forces the approval mode to `yolo` whatever the setting says. */
+	readonly #autoApprove: boolean;
+	readonly #autoReview: AutoReviewController;
 	#costGate: CostGateApi;
 	/** False for a subagent, whose gate belongs to its session tree's root. */
 	readonly #ownsCostGate: boolean;
@@ -1449,7 +1463,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#settleCallbackFlushes = 0;
 	#commandMetadataChangedListeners: CommandMetadataChangedListener[] = [];
 	#sessionChangeCallbacks = new Set<() => void>();
-	#observedSessionId: string | undefined;
+	#observedSessionHeader: SessionHeader | null | undefined;
 
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
 	#pendingNextTurnMessagesValue: CustomMessage[] = [];
@@ -3533,6 +3547,51 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				};
 			},
 		});
+		this.#autoApprove = config.autoApprove === true;
+		this.#autoReview = new AutoReviewController({
+			settings: this.settings,
+			sessionId: () => this.sessionManager.getHeader(),
+			approvalMode: () => this.approvalMode,
+			entries: () => this.sessionManager.getBranchView(),
+			writes: name => this.getToolByName(name)?.effect === "write",
+			instructionFiles: () => this.#evalToolSession?.contextFiles ?? [],
+			subagent: () => this.#agentKind === "sub",
+			delegation: () => config.autoReviewDelegation,
+			operatorInstructions: () =>
+				this.#agentKind === "main" ? this.systemPromptSources?.operatorInstructions : undefined,
+			redact: text => this.#providerBoundary.obfuscateText(text) ?? text,
+			model: createAutoReviewModel({
+				settings: this.settings,
+				registry: this.#modelRegistry,
+				sessionModel: () => this.model,
+				sessionId: () => this.sessionId,
+				usageLedger: () => this.sessionManager,
+				metadataResolver: provider => this.agent.metadataForProvider(provider),
+			}),
+			emit: event => this.#emit(event),
+			tellAgent: (text, details) => {
+				void this.sendCustomMessage<AutoReviewApprovalDetails>(
+					{
+						customType: AUTO_REVIEW_APPROVAL_MESSAGE_TYPE,
+						content: text,
+						display: true,
+						attribution: "agent",
+						details,
+					},
+					{ deliverAs: "steer", triggerTurn: true },
+				).catch(error => logger.warn("auto review approval note was not delivered", { error: String(error) }));
+			},
+		});
+		// The badge and `/auto-review status` name the reviewer model: re-read it whenever what picks it changes.
+		const refreshReviewer = () => void this.#autoReview.refreshModelStatus();
+		this.addDisposer(cfgToolsApprovalMode.listen(this.settings, refreshReviewer));
+		this.addDisposer(cfgModelRoles.listen(this.settings, refreshReviewer));
+		this.addDisposer(
+			this.subscribe(event => {
+				if (event.type === "model_changed") refreshReviewer();
+			}),
+		);
+		refreshReviewer();
 		this.agent.setOnBeforeYield(() => this.#ttsr.settleJudgments());
 		this.agent.setOnModelCallSystemPrompt(prompt => {
 			// Captured, not sent: the call may still be transformed, gated or cancelled.
@@ -4820,6 +4879,38 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** The session tree's cost gate; a root session's is replaced on `/new` and on a switch to another saved session. */
 	get costGate(): CostGateApi {
 		return this.#costGate;
+	}
+
+	/** This session's auto review: review activity, recent denials and the reviewer model's availability. */
+	get autoReview(): AutoReviewStateView {
+		return this.#autoReview;
+	}
+
+	/** The approval mode tool calls resolve under now: `tools.approvalMode`, or `yolo` under `--auto-approve`. */
+	get approvalMode(): ApprovalMode {
+		return resolveApprovalFromContext({ autoApprove: this.#autoApprove, settings: this.settings }).approvalMode;
+	}
+
+	/** True in a session started with `--auto-approve` (`--yolo`): its approval mode is `yolo` and cannot be switched. */
+	get approvalModePinned(): boolean {
+		return this.#autoApprove;
+	}
+
+	/**
+	 * Switch the approval mode for this session only, as `--approval-mode` does: a runtime override that is
+	 * never saved. Subscribers of {@link autoReview} hear the change. A session whose mode is pinned
+	 * ({@link approvalModePinned}) keeps it: nothing changes and the result is `false`.
+	 */
+	setApprovalMode(mode: ApprovalMode): boolean {
+		if (this.#autoApprove) return false;
+		cfgToolsApprovalMode.override(this.settings, mode);
+		this.#autoReview.refreshModelStatus();
+		return true;
+	}
+
+	/** Subagents inherit the user's instructions only when this session runs in `auto-review`. */
+	autoReviewDelegation(): AutoReviewDelegation | undefined {
+		return this.approvalMode === "auto-review" ? this.#autoReview.delegation() : undefined;
 	}
 
 	/** The latest model request the cost gate refused; print and RPC modes report it as the run's stop reason. */
@@ -7358,7 +7449,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// call never reaches extensions. Deny is mode-independent (tool decision
 		// or user policy), so resolving under the most permissive mode is exact;
 		// the wrapper still enforces the mode-accurate gate before execution.
-		const userPolicies: Record<string, unknown> = cfgToolsApproval.get(this.settings);
+		const { userPolicies } = resolveApprovalFromContext({ settings: this.settings, autoApprove: this.#autoApprove });
 		const approvalArgs = computer ? { actions: computer.actions } : ctx.args;
 		if (resolveApproval(ctx.tool, approvalArgs, "yolo", userPolicies).policy === "deny") {
 			return undefined;
@@ -8559,12 +8650,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * needing to re-call `#syncAgentSessionId()` on every such event.
 	 */
 	#syncAgentSessionId(sessionId?: string, notifyChange = true): void {
-		const currentSessionId = this.sessionManager.getSessionId();
-		if (this.#observedSessionId === undefined) {
-			this.#observedSessionId = currentSessionId;
-		} else if (this.#observedSessionId !== currentSessionId) {
-			this.#observedSessionId = currentSessionId;
-			if (notifyChange) this.#notifySessionChangeCallbacks();
+		const header = this.sessionManager.getHeader();
+		const previous = this.#observedSessionHeader;
+		// Reloading the same file starts a fresh approval scope without changing the session id.
+		if (previous !== header) {
+			this.#observedSessionHeader = header;
+			if (previous) this.#tools.clearAcpPermissionDecisions();
+			if (this.#extensionRunner && !this.#extensionRunner.approvalReviewer) {
+				this.#extensionRunner.approvalReviewer = {
+					mode: this.#autoReview.mode,
+					instructionFiles: () => this.#autoReview.instructionFiles(),
+					prepare: (request, prompt, signal) =>
+						requestPermissionWithSteering(this.#sessionToolsHost, signal, undefined, reviewSignal =>
+							this.#autoReview.prepare(request, prompt, reviewSignal),
+						),
+				};
+			}
+			if (notifyChange && previous && previous.id !== header?.id) this.#notifySessionChangeCallbacks();
 		}
 		const sid = this.#activeProviderSessionId(sessionId);
 		// A fork continues the transcript under the new id; Persistent controls a rewritten
@@ -18936,9 +19038,30 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				isError: reanswer.isError === true,
 				timestamp: Date.now(),
 			};
+			const toolCallId = targetEntry.message.toolCallId;
+			const previous = this.sessionManager
+				.getBranch(targetId)
+				.findLast(
+					entry =>
+						entry.type === "custom" &&
+						entry.customType === ASK_SUBMISSION &&
+						isRecord(entry.data) &&
+						entry.data.toolCallId === toolCallId,
+				);
+			const submitted = this.approvalMode === "auto-review" ? takeAskReanswer(reanswer) : undefined;
+			let parentId = targetEntry.parentId;
+			if (submitted || previous) {
+				const fields = submitted
+					? deepWalkStrings(submitted, text => this.#providerBoundary.obfuscateText(text) ?? text)
+					: { answers: [] };
+				parentId = this.sessionManager.appendAskSubmission(
+					{ ...fields, toolCallId, replaces: previous?.id },
+					parentId,
+				);
+			}
 			// The new sibling answer itself becomes the leaf below (`branch(newLeafId)`),
 			// so it must not record the pre-navigation leaf as its own.
-			newLeafId = this.sessionManager.appendMessageToBranch(toolResultMessage, targetEntry.parentId, {
+			newLeafId = this.sessionManager.appendMessageToBranch(toolResultMessage, parentId, {
 				preserveActiveLeaf: false,
 			});
 			isAskReanswerCompletion = true;
@@ -19114,6 +19237,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	buildAskReanswerContext(uiContext: ExtensionUIContext): AgentToolContext {
 		return {
 			sessionManager: this.sessionManager,
+			autoApprove: this.#autoApprove,
 			modelRegistry: this.#modelRegistry,
 			model: this.model,
 			isIdle: () => !this.isStreaming,

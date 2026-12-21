@@ -53,6 +53,7 @@ import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
+import { cfgToolsApprovalMode } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
@@ -193,6 +194,7 @@ async function createPersistedSession(cwd: string, init: InitContract = {}): Pro
 }
 
 interface ReviveOwnerOptions {
+	autoReviewDelegation?: AgentSession["autoReviewDelegation"];
 	extensionRoots?: () => EffectiveExtensionRoots;
 	preparedExtensions?: readonly PreparedExtension[];
 	/** The root's `allowRestrictedExtensionTools` policy. */
@@ -208,6 +210,7 @@ interface ReviveOwnerOptions {
 
 function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
 	const parentSession = {
+		autoReviewDelegation: owner.autoReviewDelegation ?? (() => undefined),
 		sessionManager: {
 			getCwd: () => cwd,
 			getArtifactManager: () => undefined,
@@ -923,6 +926,20 @@ describe("persisted subagent revival", () => {
 		const direct = await childOf("Main", rootModel);
 		expect(direct(rootModel)).toBeUndefined();
 		expect(() => direct(parentModel)).toThrow(/not approved/);
+	});
+
+	it("uses the root's current auto review instructions when reviving a parked agent", async () => {
+		const created = stubCreate();
+		const cwd = makeTempDir();
+		const ref = createRef(await createPersistedSession(cwd));
+		let instruction = "Inspect the tests.";
+		const revive = await reviverFor(cwd, ref, {
+			autoReviewDelegation: () => ({ userMessages: [instruction], instructions: [] }),
+		});
+		instruction = "Only read the docs.";
+		await revive(ref);
+		expect(cfgToolsApprovalMode.get(revivedSettings(created))).toBe("auto-review");
+		expect(created.options?.autoReviewDelegation?.userMessages).toEqual(["Only read the docs."]);
 	});
 
 	it("restores the persisted per-agent advisor opt-in on cold revival", async () => {

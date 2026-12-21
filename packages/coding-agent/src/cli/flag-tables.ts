@@ -180,7 +180,7 @@ function oneOf<K extends "mode" | "approvalMode" | "outputSchemaMode">(
 
 const MODES: readonly Mode[] = ["text", "json", "rpc", "rpc-ui", "acp"];
 // Mirrors `APPROVAL_MODES` in ../tools/approval, which reaches pi-utils at runtime.
-const APPROVAL_MODES: readonly ApprovalMode[] = ["always-ask", "always-ask-cached", "write", "yolo"];
+const APPROVAL_MODES: readonly ApprovalMode[] = ["always-ask", "always-ask-cached", "write", "auto-review", "yolo"];
 
 const OUTPUT_SCHEMA_MODES: readonly StructuredSubagentSchemaMode[] = ["strict", "permissive"];
 

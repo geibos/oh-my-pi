@@ -44,6 +44,7 @@ async function dispatchTan() {
 	});
 	const session = {
 		agent: { promptCacheKey: undefined, normalizedTools: () => [] },
+		autoReviewDelegation: () => undefined,
 		model: { provider: "anthropic", id: "claude-sonnet-4-5" },
 		asyncJobManager: { register },
 		sessionId: "parent-session",

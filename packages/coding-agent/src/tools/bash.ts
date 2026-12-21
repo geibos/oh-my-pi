@@ -84,7 +84,7 @@ import { appendImageLinks } from "../utils/image-temp";
 import { quotePosixArgument } from "../utils/shell-quote";
 import type { ToolSession } from ".";
 import { owningSessionId } from "./session-id";
-import { canToolAllowAvoidPrompt, truncateForPrompt } from "./approval";
+import { canToolAllowAvoidPrompt, configuredApprovalMode, truncateForPrompt } from "./approval";
 import { type BashInteractiveResult, runInteractiveBashPty } from "./bash-interactive";
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
 import { applyPatchShellInput } from "./bash-apply-patch";
@@ -957,7 +957,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		if (query?.prompts === false && policy.rules.length === 0 && authority.rules.length === 0) {
 			return "exec";
 		}
-		const allowCompound = cfgBashAllowCompoundCommands.get(this.session.settings);
+		const allowCompound = this.#allowCompoundCommands();
 		const shell = this.session.settings.getShellConfig().shell;
 		const dialect = bashApprovalDialect(shell);
 		const analysis = dialect ? analyzeBashApproval(command, dialect) : null;
@@ -1027,7 +1027,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				}
 			}
 		}
-		if (decision.kind === "allow") return { tier: "write", policy: "allow" };
+		if (
+			decision.kind === "allow" &&
+			(authorityDecision.kind === "allow" || configuredApprovalMode(this.session.settings) !== "auto-review")
+		)
+			return { tier: "write", policy: "allow" };
 		return "exec";
 	};
 	/**
@@ -1059,8 +1063,17 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		};
 	}
 
+	#allowCompoundCommands(): boolean {
+		const { settings } = this.session;
+		return (
+			cfgBashAllowCompoundCommands.get(settings) &&
+			(configuredApprovalMode(settings) !== "auto-review" ||
+				cfgBashAllowCompoundCommands.get(settings.grantAuthority()))
+		);
+	}
+
 	#formatCompoundApprovalDetails(command: string): string[] | null {
-		if (!cfgBashAllowCompoundCommands.get(this.session.settings)) return null;
+		if (!this.#allowCompoundCommands()) return null;
 		const dialect = bashApprovalDialect(this.session.settings.getShellConfig().shell);
 		if (!dialect) return null;
 		const analysis = analyzeBashApproval(command, dialect);
@@ -1121,7 +1134,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				!isCritical &&
 				!promptRule &&
 				authorityRule?.approval !== "deny" &&
-				segmentRule?.approval === "allow";
+				segmentRule?.approval === "allow" &&
+				(authorityRule?.approval === "allow" || configuredApprovalMode(this.session.settings) !== "auto-review");
 			if (mutatesShellState) chainUntainted = false;
 			if (covered && segmentRule) {
 				rows.push(`  ✓ ${truncateForPrompt(clause.text)} (allowed: ${segmentRule.match})`);
@@ -1160,8 +1174,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			timedPromotion: this.session.timedPromotion !== false,
 			autoBackgroundSeconds: FOREGROUND_WINDOW_MS / 1000,
 			approvalPatternsActive,
-			allowCompoundCommands:
-				cfgBashAllowCompoundCommands.get(this.session.settings) && bashApprovalDialect(shellConfig.shell) !== null,
+			allowCompoundCommands: this.#allowCompoundCommands() && bashApprovalDialect(shellConfig.shell) !== null,
 			hasLaunch: this.#launchEnabled,
 			canManageServices: canManageServices(this.session),
 			hasMcpMount: this.#mcpEnabled,

@@ -8,6 +8,7 @@ import { Agent, type AgentTool, type AgentToolContext } from "@oh-my-pi/pi-agent
 import { createMockModel, type MockHandler, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import * as autoReviewModel from "@oh-my-pi/pi-coding-agent/auto-review/model";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
@@ -50,6 +51,7 @@ import {
 	type ToolCommandState,
 } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { answer, scriptedModel, submitForm } from "./auto-review/harness";
 import { fixedAdvisorTools } from "./helpers/agent-session-setup";
 
 let tempDir: TempDir;
@@ -333,9 +335,8 @@ function testToolContext(settings: Settings, overrides: Partial<AgentToolContext
 	};
 }
 
-/** Extension runner over a fresh in-memory session manager, as an ACP session builds it. */
-async function makeRunner(config: Record<string, unknown>) {
-	const manager = SessionManager.inMemory(tempDir.path());
+/** Extension runner sharing the session's approval journal, as an ACP session builds it. */
+async function makeRunner(config: Record<string, unknown>, manager = SessionManager.inMemory(tempDir.path())) {
 	const auth = await AuthStorage.create(":memory:");
 	authStorages.push(auth);
 	auth.keys.setRuntime("anthropic", "test-key");
@@ -1463,20 +1464,24 @@ it("keeps an ACP rejection made before the reviewer registered", async () => {
 	expect(tool.executeCalls).toBe(0);
 });
 
-it("keeps the client gate for an unwrapped ACP tool even with a session reviewer", async () => {
-	const bridge = makeBridge(selected("reject_once"));
-	const tool = makeFakeTool("bash");
-	const { runner, manager, settings } = await makeRunner(ALWAYS_ASK);
-	await createSession([tool], { bridge, settings: ALWAYS_ASK, sessionManager: manager, extensionRunner: runner });
-	await session!.setActiveToolsByName(["bash"]);
-	const reviews = registerReviewer(runner, { decision: "allow", via: "model", reason: "Routine." });
-	await expect(run("bash", { command: "echo hi" }, { ctx: testToolContext(settings) })).rejects.toThrow(
-		/rejected by user/,
-	);
-	expect(bridge.requests).toHaveLength(1);
-	expect(reviews).toHaveLength(0);
-	expect(tool.executeCalls).toBe(0);
-});
+it.each(["always-ask", "auto-review"] as const)(
+	"keeps the client gate for an unwrapped ACP tool with a %s reviewer",
+	async mode => {
+		const bridge = makeBridge(selected("reject_once"));
+		const tool = makeFakeTool("bash");
+		const config = { "tools.approvalMode": mode };
+		const { runner, manager, settings } = await makeRunner(config);
+		await createSession([tool], { bridge, settings: config, sessionManager: manager, extensionRunner: runner });
+		await session!.setActiveToolsByName(["bash"]);
+		const reviews = registerReviewer(runner, { decision: "allow", via: "model", reason: "Routine." }, mode);
+		await expect(run("bash", { command: "echo hi" }, { ctx: testToolContext(settings) })).rejects.toThrow(
+			/rejected by user/,
+		);
+		expect(bridge.requests).toHaveLength(1);
+		expect(reviews).toHaveLength(0);
+		expect(tool.executeCalls).toBe(0);
+	},
+);
 
 it("rechecks ACP bash pattern overrides on the input a tool_call handler rewrites", async () => {
 	const config = { ...ALWAYS_ASK, "bash.patterns": [{ match: "echo confirm*", approval: "prompt" }] };
@@ -1778,12 +1783,124 @@ it.each<["allow_always" | "reject_always", "new" | "switch"]>([
 	expect(bashTool.executeCalls).toBe(decision === "allow_always" ? 2 : 0);
 });
 
+it.each(["bash", "write"])("expires a remembered %s approval when the same file is reloaded", async name => {
+	const manager = SessionManager.create(tempDir.path(), tempDir.join("approval-sessions"));
+	const { runner, settings } = await makeRunner(ALWAYS_ASK, manager);
+	const tool = makeFakeTool(name);
+	const bridge = makeBridge(selected("allow_always"));
+	const active = await createSession([new ExtensionToolWrapper(tool, runner) as AgentTool], {
+		sessionManager: manager,
+		extensionRunner: runner,
+		settings: ALWAYS_ASK,
+		bridge,
+	});
+	const call = () => run(name, { command: "echo hi" }, { ctx: testToolContext(settings) });
+	await call();
+	await call();
+	expect(bridge.requests).toHaveLength(1);
+	await active.reload();
+	await call();
+	expect(bridge.requests).toHaveLength(2);
+});
+
+it("starts fresh auto reviews on /new, resume and reload, and accepts a new one-shot answer", async () => {
+	const model = scriptedModel(request =>
+		request.stage === "fast" ? "BLOCK" : answer({ risk: "high", authorization: "none", rationale: "Outside scope." }),
+	);
+	const factory = spyOn(autoReviewModel, "createAutoReviewModel").mockReturnValue(model);
+	cleanups.push(() => factory.mockRestore());
+	const config = { "tools.approvalMode": "auto-review" };
+	const manager = SessionManager.create(tempDir.path(), tempDir.join("review-sessions"));
+	const { runner, settings } = await makeRunner(config, manager);
+	const tool = makeFakeTool("bash");
+	const bridge = { ...makeBridge(selected("reject_once")), deferAgentInitiatedTurns: true };
+	const active = await createSession([new ExtensionToolWrapper(tool, runner) as AgentTool], {
+		sessionManager: manager,
+		extensionRunner: runner,
+		settings: config,
+		bridge,
+	});
+	const call = () => run("bash", { command: "make deploy" }, { ctx: testToolContext(settings) });
+	const approve = () => active.autoReview.approveDenial(active.autoReview.recentDenials[0]!.id);
+	const original = active.sessionFile!;
+	await expect(call()).rejects.toThrow("Outside scope.");
+	expect(approve()).toBe(true);
+	const extension = registerReviewer(
+		runner,
+		{ decision: "allow", via: "model", reason: "Old session." },
+		"auto-review",
+	);
+
+	expect(await active.newSession()).toBe(true);
+	const html = '<form><label>Which environment?<input name="target"></label></form>';
+	await submitForm(manager, "ask-1", html, { data: { target: "staging only" } });
+	await expect(call()).rejects.toThrow("Outside scope.");
+	expect(model.requests.at(-1)?.context).toContain("staging only");
+	expect(extension).toHaveLength(0);
+	expect(approve()).toBe(true);
+	await call();
+	expect(tool.executeCalls).toBe(1);
+
+	expect(await active.switchSession(original)).toBe(true);
+	await expect(call()).rejects.toThrow("Outside scope.");
+	expect(model.requests.at(-1)?.context).not.toContain("staging only");
+	expect(approve()).toBe(true);
+	await active.reload();
+	await expect(call()).rejects.toThrow("Outside scope.");
+	expect(tool.executeCalls).toBe(1);
+	expect(bridge.requests).toHaveLength(0);
+});
+
 it("setActiveToolsByName normalizes legacy tool names", async () => {
 	await createSession([makeFakeTool("grep"), makeFakeTool("glob")]);
 
 	await session!.setActiveToolsByName(["Search", "glob", "grep"]);
 
 	expect(session!.getActiveToolNames().toSorted()).toEqual(["glob", "grep"]);
+});
+
+it.each([
+	{ mode: "immediate", user: true, runs: false },
+	{ mode: "wait", user: true, runs: true },
+	{ mode: "immediate", user: false, runs: true },
+] as const)("handles steering during local auto review ($mode, user: $user)", async ({ mode, user, runs }) => {
+	const reviewing = Promise.withResolvers<AbortSignal>();
+	const release = Promise.withResolvers<void>();
+	cleanups.push(release.resolve);
+	const model = scriptedModel(async (request, signal) => {
+		reviewing.resolve(signal);
+		await release.promise;
+		return request.stage === "fast" ? "LOW" : answer();
+	});
+	const factory = spyOn(autoReviewModel, "createAutoReviewModel").mockReturnValue(model);
+	cleanups.push(() => factory.mockRestore());
+	const config = { "tools.approvalMode": "auto-review" };
+	const { runner, manager, settings } = await makeRunner(config);
+	const tool = Object.assign(makeFakeTool("probe"), { approval: "exec" as const });
+	const wrapped = new ExtensionToolWrapper(tool, runner);
+	const held = heldResponse({ content: ["primary done"] });
+	const active = await createSession([wrapped as AgentTool], {
+		sessionManager: manager,
+		extensionRunner: runner,
+		settings: config,
+		responses: [held.handler, { content: ["steer received"] }],
+	});
+	active.agent.setInterruptMode(mode);
+	const prompt = active.prompt("Start the task");
+	await held.started;
+	const call = wrapped.execute("probe-1", { command: "bun test" }, undefined, undefined, testToolContext(settings));
+	const signal = await withTimeout(reviewing.promise, 3000, "auto review did not start");
+	if (user) await userSteer("stop the task")();
+	else agentSteer("agent aside");
+	expect(signal.aborted).toBe(!runs);
+	expect(JSON.stringify(manager.getBranchView())).not.toContain(user ? "stop the task" : "agent aside");
+	release.resolve();
+	if (runs) await call;
+	else await expect(call).rejects.toThrow("superseded by user steering");
+	expect(tool.executeCalls).toBe(runs ? 1 : 0);
+	held.release();
+	await withTimeout(prompt, 3000, "queued message was not delivered");
+	expect(messageIndex("user", user ? "stop the task" : "agent aside")).toBeGreaterThanOrEqual(0);
 });
 
 // Steering supersedes an open permission dialog (ACP `_session/steering`)

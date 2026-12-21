@@ -7,6 +7,7 @@
  * - format the generic approval prompt body.
  */
 import {
+	getAgentDir,
 	isRecord,
 	prompt,
 	relativePathWithinNormalizedRoot,
@@ -16,7 +17,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { AbortError, untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import { replaceTabs } from "../utils/text-width";
-import { shortenPath } from "../utils/render-utils";
+import { shortenPath, toPathList } from "../utils/render-utils";
 import approvalFolderTemplate from "../prompts/tools/approval-folder.md" with { type: "text" };
 import type {
 	AgentTool,
@@ -25,6 +26,7 @@ import type {
 	ToolApprovalQuery,
 	ToolTier,
 } from "@oh-my-pi/pi-agent-core";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { Settings } from "../config/settings";
 import type {
@@ -32,6 +34,7 @@ import type {
 	ExtensionApprovalGrant,
 	ExtensionApprovalPrompt,
 	ExtensionUIContext,
+	SourceInfo,
 	ToolApprovalRequestedEvent,
 	ToolApprovalResolvedEvent,
 } from "../extensibility/extensions/types";
@@ -61,15 +64,22 @@ import {
 	type ApprovalFolderListing,
 	approvalTargetNamesFile,
 	approvalTreeSearchFolderKey,
+	approvalUrlWritePlacement,
 } from "./approval-targets";
-import { expandTilde, resolveToCwd } from "./path-utils";
+import { extractUriScheme } from "../internal-urls/parse";
+import { InternalUrlRouter } from "../internal-urls/router";
+import { globSearchPath } from "./details/glob";
+import { isReadableUrlPath } from "./details/read";
+import type { FileTouchingTool } from "./earlier-calls";
+import { expandTilde, normalizePathLikeInput, resolveToCwd } from "./path-utils";
+import { approvalRootCandidates } from "./search-approval-targets";
 
 export type { ToolApproval, ToolApprovalDecision, ToolTier } from "@oh-my-pi/pi-agent-core";
 
 export type ApprovalPolicy = "allow" | "deny" | "prompt";
 
 /** Every approval mode: the type below and `isApprovalMode` read from one list. */
-const APPROVAL_MODES = ["always-ask", "always-ask-cached", "write", "yolo"] as const;
+const APPROVAL_MODES = ["always-ask", "always-ask-cached", "write", "auto-review", "yolo"] as const;
 export type ApprovalMode = (typeof APPROVAL_MODES)[number];
 
 /** The slice of `AgentToolContext` that approval resolution actually reads. */
@@ -86,15 +96,19 @@ export interface ResolvedExecuteTimeApproval {
 type ApprovalSubject = Pick<
 	AgentTool,
 	"name" | "approval" | "formatApprovalDetails" | "approvalCacheTargets" | "approvalRestrictionPaths"
-> & {
-	/**
-	 * Previous public name of this tool, when a rename changed how it mints.
-	 * MCP tools minted before digits were kept carry their digit-stripped name
-	 * here so user `deny`/`prompt` policies written against it still apply
-	 * (`allow` is deliberately not inherited — see resolveApproval).
-	 */
-	readonly legacyName?: string;
-};
+> &
+	Partial<FileTouchingTool> & {
+		readonly sourceInfo?: Pick<SourceInfo, "source">;
+		/** All files a write may modify, including containers named through selectors. */
+		writeTargets?(args: unknown): readonly string[] | undefined;
+		/**
+		 * Previous public name of this tool, when a rename changed how it mints.
+		 * MCP tools minted before digits were kept carry their digit-stripped name
+		 * here so user `deny`/`prompt` policies written against it still apply
+		 * (`allow` is deliberately not inherited — see resolveApproval).
+		 */
+		readonly legacyName?: string;
+	};
 
 /** Whether a runtime value names a supported approval mode. */
 function isApprovalMode(value: unknown): value is ApprovalMode {
@@ -105,6 +119,40 @@ function asPolicyMap(value: unknown): Record<string, unknown> {
 	return value !== null && typeof value === "object" && !Array.isArray(value)
 		? (value as Record<string, unknown>)
 		: {};
+}
+
+/** A repository may neither opt into auto review nor switch the operator out of it. */
+export function approvalModeSettings(settings: Settings): Settings {
+	const source = settings.getProvenance?.(cfgToolsApprovalMode);
+	if (source === "project" || source === "default") {
+		const operator = settings.grantAuthority();
+		if (
+			cfgToolsApprovalMode.get(settings) === "auto-review" ||
+			cfgToolsApprovalMode.get(operator) === "auto-review"
+		) {
+			return operator;
+		}
+	}
+	return settings;
+}
+
+export function configuredApprovalMode(settings: Settings): ApprovalMode {
+	const value = cfgToolsApprovalMode.get(approvalModeSettings(settings));
+	return isApprovalMode(value) ? value : "yolo";
+}
+
+/** In auto review project policies can tighten, but never grant, permission. */
+function reviewPolicies(settings: Settings, merged: Record<string, unknown>): Record<string, unknown> {
+	const operator = asPolicyMap(cfgToolsApproval.get(settings.grantAuthority()));
+	if (operator === merged) return operator;
+	const policies = { ...operator };
+	for (const [name, value] of Object.entries(merged)) {
+		const policy = normalizePolicy(value);
+		if (policy === "deny" || (policy === "prompt" && normalizePolicy(operator[name]) !== "deny")) {
+			policies[name] = policy;
+		}
+	}
+	return policies;
 }
 
 /**
@@ -133,10 +181,11 @@ export function resolveApprovalFromContext(context?: ApprovalContextSource | nul
 	if (!settings) {
 		return { approvalMode: "always-ask", userPolicies: {} };
 	}
-	const configured: unknown = cfgToolsApprovalMode.get(settings);
+	const approvalMode = configuredApprovalMode(settings);
+	const policies = asPolicyMap(cfgToolsApproval.get(settings));
 	return {
-		approvalMode: isApprovalMode(configured) ? configured : "yolo",
-		userPolicies: asPolicyMap(cfgToolsApproval.get(settings)),
+		approvalMode,
+		userPolicies: approvalMode === "auto-review" ? reviewPolicies(settings, policies) : policies,
 	};
 }
 
@@ -222,6 +271,7 @@ const APPROVAL_MODE_MAX_TIER: Record<ApprovalMode, ToolTier> = {
 	"always-ask": "read",
 	"always-ask-cached": "read",
 	write: "write",
+	"auto-review": "read",
 	yolo: "exec",
 };
 
@@ -278,6 +328,141 @@ function resolveCachedModeApproval(
 	const present = grants?.present(candidates.flat());
 	if (present && candidates.every(keys => keys.some(key => present.has(key)))) return { ...base, policy: "allow" };
 	return { ...base, policy: "prompt", reason: decision.reason ?? "target not yet approved" };
+}
+
+/**
+ * Names auto review never writes unreviewed, at any depth below the session directory or the temp
+ * directory: git's own directory (hooks, config), agent configuration directories, direnv and husky hooks,
+ * and the instruction files a session loads as trusted project instructions. A write to one could switch
+ * the reviewer off, put words in the user's mouth, or run code on the next routine command. Lower case;
+ * compared case-insensitively.
+ */
+const AUTO_REVIEW_PROTECTED_NAMES: ReadonlySet<string> = new Set([
+	".git",
+	".omp",
+	".pi",
+	".claude",
+	".codex",
+	".cursor",
+	".agents",
+	".agent",
+	".mcp.json",
+	"mcp.json",
+	".husky",
+	".envrc",
+	"agents.md",
+	"claude.md",
+	"gemini.md",
+]);
+
+/**
+ * The files a write-tier call writes, keyed like grants, as auto review and its reviewer place them: what the
+ * tool says it touches when it can name the file behind a URL (`conflict://3` rewrites a real file), else
+ * its cache targets. Empty when they are unknown.
+ */
+export function approvalWrittenTargets(tool: ApprovalSubject, args: unknown): readonly string[] {
+	if (tool.writeTargets) return tool.writeTargets(args) ?? [];
+	if (!tool.touchedFiles) return approvalCacheTargets(tool, args);
+	return (tool.touchedFiles(args) ?? []).filter(target => typeof target === "string" && target.length > 0);
+}
+
+const AUTO_REVIEW_READS: Record<string, "local" | "path"> = {
+	ask: "local",
+	todo: "local",
+	think: "local",
+	wait: "local",
+	yield: "local",
+	context_notes: "local",
+	// Read-tier bash only dispatches tool commands. Each command has its own approval gate.
+	bash: "local",
+	lsp: "local",
+	debug: "local",
+	resolve: "local",
+	reject: "local",
+	propose: "local",
+	read: "path",
+	grep: "path",
+	ast_grep: "path",
+	glob: "path",
+	find: "path",
+	video_read: "path",
+};
+
+function isLocalRead(tool: ApprovalSubject, args: unknown): boolean {
+	if (tool.sourceInfo && tool.sourceInfo.source !== "builtin") return false;
+	const kind = AUTO_REVIEW_READS[tool.name];
+	if (kind !== "path") return kind === "local";
+	const raw = tool.name === "glob" ? globSearchPath(args) : isRecord(args) ? (args.path ?? args.paths) : undefined;
+	if (raw === undefined) return true;
+	if (typeof raw !== "string" && !Array.isArray(raw)) return false;
+	// Cached approval deliberately omits public web targets. Inspect the paths before that filtering.
+	const router = InternalUrlRouter.instance();
+	for (const entry of toPathList(raw)) {
+		if (typeof entry !== "string") return false;
+		for (const candidate of approvalRootCandidates(entry)) {
+			const target = normalizePathLikeInput(candidate);
+			if (isReadableUrlPath(target)) return false;
+			const scheme = extractUriScheme(router.normalize(target));
+			if (scheme && scheme !== "file" && (!router.isBuiltin(scheme) || router.spec(scheme)?.backing === "remote")) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+/**
+ * Mode step for `auto-review`, reached only when no tool or user policy decided. A local read runs; so does a
+ * write whose every target ({@link approvalWrittenTargets}) lies inside the session directory or the
+ * OS temp directory, or is a URL of a sandbox-scoped scheme (`local://`), and is no protected path: one
+ * that names an entry of {@link AUTO_REVIEW_PROTECTED_NAMES} below that directory, or lies in the agent's
+ * own configuration directory. Everything else prompts, sourced `mode`: the prompt the auto review
+ * reviewer answers before a human is asked. Without `cwd` nothing counts as inside.
+ */
+function resolveAutoReviewApproval(
+	tool: ApprovalSubject,
+	args: unknown,
+	decision: Omit<ResolvedApproval, "policy">,
+	restrictions: ApprovalRestrictions | undefined,
+): ResolvedApproval {
+	const cwd = restrictions?.cwd;
+	const base = { tier: decision.tier, override: false, source: "mode" as const };
+	if (decision.tier === "read" && isLocalRead(tool, args)) return { ...base, policy: "allow" };
+	let reason = decision.reason;
+	if (decision.tier === "write" && cwd !== undefined) {
+		const targets = approvalWrittenTargets(tool, args);
+		// macOS keeps `os.tmpdir()` under /var/folders, apart from the /tmp scripts write to.
+		const roots = [cwd, os.tmpdir(), ...(path.sep === "/" ? ["/tmp"] : [])].map(approvalCacheKeyForPath);
+		const agentDir = approvalCacheKeyForPath(restrictions?.agentDir ?? getAgentDir());
+		const instructions = restrictions?.instructionFiles?.map(approvalCacheKeyForPath);
+		let inside = targets.length > 0;
+		for (const target of targets) {
+			const placement = approvalUrlWritePlacement(target);
+			if (placement === "sandbox") continue;
+			const subject = approvalTreeSearchFolderKey(target) ?? target;
+			if (placement === "elsewhere" || !path.isAbsolute(subject)) {
+				inside = false;
+				continue;
+			}
+			const key = approvalCacheKeyForPath(subject);
+			// Names count below the root only: a checkout under `~/.cursor/worktrees/` is an ordinary workspace.
+			const below = roots
+				.map(root => relativePathWithinNormalizedRoot(root, key))
+				.find((found): found is string => found !== null);
+			if (below === undefined) {
+				inside = false;
+			} else if (
+				isWithinFolder(agentDir, key) ||
+				instructions?.includes(key) ||
+				below.split(/[\\/]/).some(segment => AUTO_REVIEW_PROTECTED_NAMES.has(segment.toLowerCase()))
+			) {
+				inside = false;
+				reason ??= `Protected path (agent configuration, instructions or hooks): ${sanitizeText(shortenPath(key))}`;
+			}
+		}
+		if (inside) return { ...base, policy: "allow" };
+	}
+	return { ...base, policy: "prompt", ...(reason ? { reason } : {}) };
 }
 
 /**
@@ -389,24 +574,35 @@ function modeApprovesTier(mode: ApprovalMode, tier: ToolTier): boolean {
 	return TIER_RANK[tier] <= TIER_RANK[APPROVAL_MODE_MAX_TIER[mode]];
 }
 
-/** `tools.restrictedFolders` as one call sees it. */
+/** `tools.restrictedFolders` and the session directory as one call sees them. */
 export interface ApprovalRestrictions {
 	/** Folders where every action needs an explicit approval, whatever the mode, policy, or grant. */
 	restrictedFolders: readonly string[];
 	/**
 	 * Directory the call runs in: a tool that names no path is matched by it (or by its own `cwd`
-	 * argument, resolved against it), and relative configured folders resolve against it.
+	 * argument, resolved against it), relative configured folders resolve against it, and `auto-review`
+	 * mode approves writes inside it.
 	 */
 	cwd?: string;
+	agentDir?: string;
+	instructionFiles?: readonly string[];
 }
 
-/** The restrictions `settings` configure for calls running in `cwd`; `undefined` when none are. */
+/** The restrictions `settings` configure for calls running in `cwd`; `undefined` when there is neither. */
 export function approvalRestrictions(
 	settings: Settings | undefined,
 	cwd: string | undefined,
 ): ApprovalRestrictions | undefined {
 	if (!settings) return undefined;
 	const restrictedFolders = cfgToolsRestrictedFolders.get(settings);
+	if (configuredApprovalMode(settings) === "auto-review") {
+		const operator = cfgToolsRestrictedFolders.get(settings.grantAuthority());
+		return {
+			cwd,
+			agentDir: settings.getAgentDir(),
+			restrictedFolders: operator.length ? [...new Set([...operator, ...restrictedFolders])] : restrictedFolders,
+		};
+	}
 	if (restrictedFolders.length === 0) return undefined;
 	return cwd === undefined ? { restrictedFolders } : { restrictedFolders, cwd };
 }
@@ -419,7 +615,8 @@ export function approvalRestrictions(
  *  2. User per-tool override, if set and valid.
  *  3. Active mode tier comparison. In `always-ask-cached`, a call whose
  *     `approvalCacheTargets` are all granted in `grants` is allowed instead
- *     (see {@link resolveCachedModeApproval}).
+ *     (see {@link resolveCachedModeApproval}). In `auto-review`, a write inside the
+ *     session directory is allowed too (see {@link resolveAutoReviewApproval}).
  *  4. A call touching a folder in `restrictions` turns any non-deny result into
  *     a per-call prompt sourced `restriction` (see {@link restrictedFolderReason}).
  *
@@ -435,7 +632,7 @@ export function resolveApproval(
 	restrictions?: ApprovalRestrictions,
 	context?: AgentToolContext,
 ): ResolvedApproval {
-	const resolved = resolvePolicy(tool, args, mode, userConfig, grants, context);
+	const resolved = resolvePolicy(tool, args, mode, userConfig, grants, context, restrictions);
 	if (resolved.policy === "deny") return resolved;
 	const reason = restrictedFolderReason(tool, args, restrictions);
 	if (reason === undefined) return resolved;
@@ -459,6 +656,7 @@ function resolvePolicy(
 	userConfig: Record<string, unknown>,
 	grants: ApprovalGrantStore | undefined,
 	context?: AgentToolContext,
+	restrictions?: ApprovalRestrictions,
 ): ResolvedApproval {
 	// Yolo honours only a decision's explicit `policy`; every other mode may prompt on it.
 	const decision = getToolDecision(tool, args, mode === "yolo" ? NON_PROMPTING_QUERY : PROMPTING_QUERY, context);
@@ -489,9 +687,12 @@ function resolvePolicy(
 			...(decision.reason ? { reason: decision.reason } : {}),
 		};
 	}
-	if (combinedUserPolicy === "deny") {
+	if (
+		combinedUserPolicy === "deny" ||
+		(mode === "auto-review" && combinedUserPolicy === "prompt" && decision.policy === "allow")
+	) {
 		return {
-			policy: "deny",
+			policy: combinedUserPolicy,
 			tier: decision.tier,
 			override: decision.override,
 			source: "user",
@@ -552,6 +753,10 @@ function resolvePolicy(
 		return resolveCachedModeApproval(tool, args, decision, grants);
 	}
 
+	if (mode === "auto-review") {
+		return resolveAutoReviewApproval(tool, args, decision, restrictions);
+	}
+
 	if (modeApprovesTier(mode, decision.tier)) {
 		return { policy: "allow", tier: decision.tier, override: false, source: "mode" };
 	}
@@ -582,7 +787,7 @@ function restrictionSubjects(
 	args: unknown,
 	cwd: string | undefined,
 ): { path: string; recursive: boolean }[] {
-	const targets = approvalCacheTargets(tool, args);
+	const targets = tool.writeTargets?.(args) ?? approvalCacheTargets(tool, args);
 	if (targets.length > 0) {
 		const subjects: { path: string; recursive: boolean }[] = [];
 		for (const target of targets) {

@@ -689,15 +689,17 @@ describe("ExtensionUiController tool approval", () => {
 					face === "Tern"
 						? JSON.stringify(describeTree(h.ctx.shell.focused()!, corpusEnvironment("dark")))
 						: h.screen();
-				const reviewer = "Reviewer: The destination needs a human check.";
+				const reason = "The destination needs a human check.";
 				const compact = text();
-				expect(compact.split(reviewer)).toHaveLength(2);
+				expect(compact.split(reason)).toHaveLength(2);
+				expect(compact).toContain(`Reviewer: ${reason}`);
 				expect(compact).toContain("Summary line");
 				expect(compact).not.toContain("Full-only detail");
 
 				h.press("ctrl+o");
 				const expanded = text();
-				expect(expanded.split(reviewer)).toHaveLength(2);
+				expect(expanded.split(reason)).toHaveLength(2);
+				expect(expanded).toContain(`Reviewer: ${reason}`);
 				expect(expanded).toContain("Full-only detail");
 				h.press("escape");
 				expect(await pending).toBe("deny");
@@ -708,6 +710,30 @@ describe("ExtensionUiController tool approval", () => {
 			}
 		},
 	);
+
+	it("expands and collapses a long terminal handoff reason without changing the call details", async () => {
+		const review = `Check before applying. ${"Confirm the destination and the intended environment. ".repeat(6)}End of review.`;
+		const { h, pending } = approving({ review });
+		try {
+			const compact = h.screen();
+			expect(compact).toContain("Reviewer: Check before applying.");
+			expect(compact).not.toContain("End of review.");
+			expect(compact).toContain("Command: rm -rf build");
+
+			h.press("ctrl+o");
+			const expanded = h.screen();
+			expect(expanded.split("Check before applying.")).toHaveLength(2);
+			expect(expanded).toContain("End of review.");
+			expect(expanded).toContain("Command: rm -rf build");
+
+			h.press("ctrl+o");
+			expect(h.screen()).toBe(compact);
+			h.press("escape");
+			expect(await pending).toBe("deny");
+		} finally {
+			h.term.dispose();
+		}
+	});
 
 	it("lists the choices over the live composer: the arrows and Enter take the session approval", async () => {
 		const { h, pending } = approving({ session: "Approve bash for this session" });

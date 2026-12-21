@@ -186,6 +186,34 @@ export const eventDefs = {
 		{ type: "'todo_updated'", phases: "TodoPhase[]" },
 		"The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos`. A direct `todo` call reports its list in its tool result.",
 	),
+	AutoReviewVerdict: doc(
+		{
+			outcome: doc(
+				"'allow' | 'deny' | 'ask'",
+				"`ask` hands the call to a person, or refuses it when nobody can be asked.",
+			),
+			source: doc(
+				"'fast' | 'reasoned' | 'cache' | 'breaker' | 'failure'",
+				"How the verdict was reached; `failure` means the reviewer could not judge and the call failed closed.",
+			),
+			rationale: "string",
+			"risk?": "'low' | 'medium' | 'high' | 'critical'",
+			"authorization?": "'none' | 'low' | 'medium' | 'high'",
+			"model?": doc("string", "`provider/id` of the model that judged."),
+			durationMs: "number.integer",
+		},
+		"The auto reviewer's verdict on one tool call.",
+	),
+	AutoReviewEvent: doc(
+		{
+			type: "'auto_review'",
+			phase: "'start' | 'end'",
+			toolCallId: "string",
+			toolName: "string",
+			"verdict?": doc("AutoReviewVerdict", "Present on `end`."),
+		},
+		"Brackets one auto review of a tool call (`tools.approvalMode: auto-review`).",
+	),
 	IrcMessageEvent: { type: "'irc_message'", message: "CustomMessage" },
 	NoticeEvent: { type: "'notice'", level: "NotifyType", message: "string", "source?": "string" },
 	ThinkingLevelChangedEvent: doc(
@@ -250,6 +278,7 @@ export const eventDefs = {
 			"TodoReminderEvent",
 			"TodoAutoClearEvent",
 			"TodoUpdatedEvent",
+			"AutoReviewEvent",
 			"IrcMessageEvent",
 			"NoticeEvent",
 			"ThinkingLevelChangedEvent",

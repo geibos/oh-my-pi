@@ -1476,6 +1476,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	#pendingModelSwitch: { model: Model; thinkingLevel?: ConfiguredThinkingLevel } | undefined;
 	#pendingPlanModelSwitch = false;
 	#planModeHasEntered = false;
+	/** The reason auto review's reviewer model cannot run, as last warned about. */
+	#autoReviewUnavailable: string | undefined;
 	#planReview: PlanReviewModel | undefined;
 	#planReviewOverlayHandle: OverlayHandle | undefined;
 	#sessionInfoOverlayHandle: OverlayHandle | undefined;
@@ -2744,6 +2746,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		});
 
 		this.#eventBusUnsubscribers.push(this.#runScheduledPrompts());
+
+		this.#syncAutoReviewStatus();
+		this.#eventBusUnsubscribers.push(this.session.autoReview.subscribe(() => this.#syncAutoReviewStatus()));
 
 		this.#eventBusUnsubscribers.push(
 			// A run opens once (its loops each emit `agent_start`): a /btw topic left by a run a transition
@@ -4539,6 +4544,25 @@ export class InteractiveMode implements InteractiveModeContext {
 	#updatePlanModeStatus(): void {
 		this.statusLine.setModes({ plan: this.planModeEnabled });
 		this.#notifyModeChanged();
+	}
+
+	/**
+	 * The status line's `Auto review` badge follows the session's approval mode and its reviewer: the reviews
+	 * in flight, and a reviewer model that cannot run (warned about once each time it turns up).
+	 */
+	#syncAutoReviewStatus(): void {
+		const { approvalMode, autoReview } = this.session;
+		const status = approvalMode === "auto-review" ? autoReview.modelStatus : undefined;
+		const unavailable = status?.kind === "unavailable" ? status.reason : undefined;
+		this.statusLine.setModes({
+			autoReview:
+				approvalMode === "auto-review"
+					? { pending: autoReview.pendingReviews, ...(unavailable !== undefined ? { unavailable } : {}) }
+					: undefined,
+		});
+		if (unavailable !== undefined && unavailable !== this.#autoReviewUnavailable)
+			this.showWarning(`Auto review has no reviewer model (${unavailable}). Risky tool calls ask you instead.`);
+		this.#autoReviewUnavailable = unavailable;
 	}
 
 	#updateVibeModeStatus(): void {

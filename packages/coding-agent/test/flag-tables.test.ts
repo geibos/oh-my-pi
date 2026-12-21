@@ -85,6 +85,10 @@ describe("--tools", () => {
 });
 
 describe("enum validation", () => {
+	it("accepts auto review as a session approval mode", () => {
+		expect(parseArgs(["--approval-mode", "auto-review"]).approvalMode).toBe("auto-review");
+	});
+
 	it.each([
 		["--approval-mode", "approvalMode", "yolo", "sometimes"],
 		["--mode", "mode", "json", "bogus"],

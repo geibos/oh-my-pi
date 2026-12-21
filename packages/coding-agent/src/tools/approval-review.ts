@@ -16,6 +16,8 @@ export interface ApprovalCall {
 	readonly cwd: string;
 	/** True when `args` hides a named secret, so calls that differ only in it look the same. */
 	readonly masked: boolean;
+	/** Files this call may change, omitted when the arguments hide a named secret. */
+	readonly targets?: readonly string[];
 }
 
 /**
@@ -38,6 +40,8 @@ export type ReviewableApproval = Readonly<ApprovalRequestSubject & { tier: ToolT
 
 export interface ApprovalReviewer {
 	readonly mode: ApprovalMode;
+	/** Instruction files loaded by this session, including their imports. */
+	instructionFiles?(): readonly string[];
 	/**
 	 * Judge `request` without changing any state, and return the commit that applies the result (a cache
 	 * entry, a denial count, a spent allowance) and reports it. The broker calls the commit once,

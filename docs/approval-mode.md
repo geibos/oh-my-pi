@@ -19,13 +19,14 @@ A mounted tool called as a bash command is approved by its own tier and `tools.a
 
 ## Modes
 
-Configure with `tools.approvalMode`:
+Use `/permissions` to pick a mode for the current session, or type a mode name directly, for example `/permissions yolo` or `/permissions auto-review`. Press Esc to cancel. To set the default for new sessions, use `tools.approvalMode`:
 
 | Mode                | Auto-approves                                          | Prompts for                 |
 | ------------------- | ------------------------------------------------------ | --------------------------- |
 | `always-ask`        | `read`                                                 | `write`, `exec`             |
 | `always-ask-cached` | `read` without file targets, granted files and folders | file reads, `write`, `exec` |
 | `write`             | `read`, `write`                                        | `exec`                      |
+| `auto-review`       | local reads, ordinary workspace and temp writes, and actions the reviewer allows | reviewer failures and denial limits |
 | `yolo` (default)    | `read`, `write`, `exec`                                | none                        |
 
 `--approval-mode <mode>` overrides the configured mode for the session. `--auto-approve` and `--yolo` force yolo execution even when an explicit `--approval-mode` is also supplied; tool/user denies and explicit tool prompt policies still apply.
@@ -48,6 +49,90 @@ The **Remember across sessions** toggle above these answers decides where a gran
 - A read of `file.ts:120-140` and a write to `file.ts` share one key: selectors are peeled, the path is resolved against the session cwd and through symlinks (including a symlinked parent of a file that does not exist yet), and on Windows case is folded.
 - Grant answers appear only on prompts the mode raised. Prompts forced by a tool policy, an `override` (bash critical commands), a `tools.approval.<tool>: prompt` rule, or a pending provider safety check keep plain Approve/Deny and record nothing.
 - `/forget-approvals` clears the database and every conversation's session grants for the active agent directory. Deleting rows (`DELETE FROM grants`) or the file works too; every check reads the database fresh, so no restart is needed.
+
+## Auto review (`auto-review`)
+
+In auto review, the reviewer checks the effects of an action. Routine work can proceed without a separate request for each step. If a call crosses a boundary you set or would take an unauthorized risk, the reviewer blocks it and tells the agent why. Enable it with `tools.approvalMode: auto-review`, `--approval-mode auto-review`, or `/auto-review`. The default stays `yolo`.
+
+| Call | Result |
+| --- | --- |
+| Trusted local reads, such as reading a source file or searching the workspace | runs |
+| Reads that can send data off the machine, such as web searches and remote URLs, and unfamiliar read tools | reviewer |
+| `write` tier, every reported target inside the session directory or the OS temp directory (a sandbox-scoped internal URL such as `local://` counts as inside), none of them a protected path | runs |
+| `write` tier with a target elsewhere, a protected path, another write-tier internal URL (`vault://`, `cfg://`), or reporting no targets (MCP tools) | reviewer |
+| `exec` tier | reviewer |
+| an explicit tool or user policy, a restricted folder, a provider safety check | as in every other mode |
+
+The reviewer only replaces a prompt the mode raised. A tool or user `deny`, a user `tools.approval.<tool>: prompt`, a tool's own `prompt` or override (bash critical patterns, `bash.patterns` prompt rules), `tools.restrictedFolders`, provider safety checks and extension `tool_call` blocks are resolved first and never reach it; an explicit `allow` still runs without a review. It judges the arguments that will run, after any `tool_call` rewrite. An extension answering `tool_approval_requested` through `ctx.resolveToolApproval` answers before the reviewer does.
+
+A review has three outcomes:
+
+- **allow**: the call runs. This creates no session or Ask-and-remember grant.
+- **deny**: the agent receives `Blocked by reviewer: <rationale>`. It can continue other work or choose a safer approach without interrupting you.
+- **ask**: if the reviewer fails or reaches a denial limit, you decide for this call only. Without an interactive UI (print mode, subagents), the call is refused.
+
+A session approval given in another mode (or "Always allow" in an ACP client) does not skip the reviewer once the mode is `auto-review`. Only an explicit `tools.approval.<tool>: allow` does.
+
+### Protected paths
+
+A write is never auto-allowed, even inside the session or temp directory, when its path below that directory names one of these. It goes to the reviewer, which allows it only when you asked for that change:
+
+| Path | Why |
+| --- | --- |
+| `.git/` | hooks and config run on the next routine git command |
+| `.omp/`, `.pi/`, `.claude/`, `.codex/`, `.cursor/`, `.agent/`, `.agents/` | agent configuration: approval policies, hooks, skills |
+| `.mcp.json`, `mcp.json` | MCP server configuration |
+| `.envrc`, `.husky/` | run by direnv or on the next commit |
+| `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` at any depth, and files the session loaded as instructions or their imports | project instructions |
+
+Names match case-insensitively. The agent's own configuration directory (`~/.omp/agent`) is protected as a whole. A URL that rewrites a real file (`conflict://`) is placed by that file.
+
+Auto review checks what a call will do. It does not enforce workflow preferences such as planning or running tests first. Explicit limits on actions still apply, including "don't push until I approve". The reviewer also blocks actions driven by malicious instructions.
+
+Low and medium risk actions need no separate authorization. High risk actions must have a narrow scope and at least medium authorization: you clearly requested the effect, even if you left the implementation to the agent. For example, asking to update one staging service covers rolling out its new image there. It does not cover production. OMP always denies critical risk. If the reviewer cannot judge a call (missing model, provider error, timeout, invalid response, or arguments over 32,000 characters), OMP asks you instead of running it.
+
+### What the reviewer sees
+
+- Your messages, explicit session instructions, project instructions (`AGENTS.md`, `CLAUDE.md`), and `autoReview.environment`, `autoReview.allow` and `autoReview.block`.
+- Answers and notes you submit through the built-in `ask` form while auto review is on, with the questions they answer. Cancelled forms, timed-out defaults and text returned by other tools do not grant permission.
+- Recent conversation and tool activity in order, including assistant proposals and selected results. A reply like "yes" can refer to a specific proposal you just saw. The proposal alone grants no permission.
+- File writes since the last model approval, in full. If these exceed 96,000 characters, the reviewer hands the decision to you.
+- The pending call: tool, tier, working directory, write targets, approval reason, arguments, and the same detail lines the approval prompt shows.
+
+Other tool results and assistant messages are evidence only. Project files can impose limits but cannot grant permission. Named secrets are masked before review and in the displayed or saved rationale. A limit you set ("don't push") holds until you lift it.
+
+### Reviewer model
+
+The reviewer runs on the `autoReview` model role. Unset, the role follows the `judge` role and its fallback chain (`@tiny`, `@smol`, `@default`), drawing only chat models, then the session's own model. Model roles and the `autoReview.*` settings are read from your own configuration only; a project's config cannot change them. With `autoReview.twoStage` (default on), the model answers `LOW` or `MEDIUM` to allow a call when no rule blocks it. Any other reply goes to the full reasoned review. Turn off `autoReview.twoStage` to skip the fast pass. The model is checked when auto review turns on and at session start.
+
+### Cache and denial limits
+
+An identical call can reuse a verdict within a turn if the evidence is unchanged. A new user message or submitted answer invalidates earlier verdicts and resets the consecutive denial count. A one-time approval also expires after an intervening write or a session reload. After `autoReview.maxConsecutiveDenials` (3) denials in a row or `autoReview.maxTotalDenials` (20) in a session, OMP asks you to decide instead.
+
+### Settings
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `autoReview.twoStage` | `true` | Fast pass allows `LOW` or `MEDIUM`. Other replies get the full reasoned review. |
+| `autoReview.timeoutMs` | `60000` | Time limit of one review, both stages; then it fails closed |
+| `autoReview.maxConsecutiveDenials` | `3` | Denials in a row before reviewed calls go to you |
+| `autoReview.maxTotalDenials` | `20` | Denials per session before reviewed calls go to you |
+| `autoReview.environment` | `[]` | Facts the reviewer may rely on, e.g. `"origin is my own fork"` |
+| `autoReview.allow` | `[]` | Actions the reviewer should allow without asking |
+| `autoReview.block` | `[]` | Actions the reviewer must block |
+
+### In the TUI
+
+- `/auto-review [on|off|status|denials]`: bare, it toggles. `off` returns to the mode auto review replaced (or the configured mode; `always-ask` if that is `auto-review`). `status` shows the reviewer model and the review counts. `denials` lists recent denials; choosing one lets the identical retry of that call through once and tells the agent you approved it.
+- `app.approvalMode.cycle` (default `Alt+Shift+A`) steps the session through `always-ask`, `always-ask-cached`, `write`, `auto-review`, `yolo`.
+- A session started with `--auto-approve` (`--yolo`) is pinned to `yolo`. Neither `/permissions`, `/auto-review on` nor the cycle key can change it. Start with `--approval-mode yolo` if you want to switch later.
+- The status line shows an `Auto review` badge, `reviewing N` while reviews run, and a warning when no reviewer model with a credential resolves. A call under review shows `auto reviewing`; an allowed call gets an `auto ✓` mark (the rationale when expanded); a denied call renders as a "Blocked by auto review" card; an escalated call opens the approval prompt.
+
+RPC clients receive `auto_review` events (`phase: "start" | "end"`; `end` carries the verdict). The session journal's `tool_approval_resolved` records and the extension event of the same name carry `by: "reviewer"` and the `review` for reviewer answers. A handoff keeps the `ask` review and records who answered. ACP clients get a `tool_call_update` per review whose `_meta.autoReview.state` is `reviewing`, `allowed`, `blocked` or `escalated`.
+
+### Limits
+
+The reviewer can make mistakes. An approved command keeps its normal access. Keep `tools.approval` denies, `bash.patterns` and `tools.restrictedFolders` for anything that must never run unattended. Eval prelude host calls go through the same reviewer.
 
 ## Restricted folders
 
@@ -218,4 +303,6 @@ For `delete`, `move`, and `edit` patches containing deletion or rename operation
 
 ## Subagents
 
-Subagents run headless with `tools.approvalMode: yolo` so ordinary tier-based prompts do not stall them. The parent `task` approval is the authorization boundary. Per-tool policies still use the normal resolver: user `deny` remains absolute, and any call that resolves to `prompt` rejects because a headless subagent cannot satisfy it.
+Subagents normally run in `yolo` mode. The parent approves the `task` call. Per-tool denials still apply, and a call that needs a human answer is refused because subagents have no UI.
+
+In `auto-review`, subagents also run in `auto-review`. A subagent gets a snapshot of the root user's messages, submitted answers and instructions when it starts or resumes. Later changes to those instructions do not reach an already running subagent. The parent agent's assignment grants no additional permission. If the reviewer cannot decide, the call is refused.

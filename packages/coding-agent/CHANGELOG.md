@@ -4,6 +4,8 @@
 
 ### Added
 
+- Added `auto-review` to check risky tool calls against the user's instructions, submitted answers and recent session activity. See [approval modes](../../docs/approval-mode.md#auto-review-auto-review).
+- Added `/permissions` to switch approval modes for the session and `/auto-review` to inspect reviews and allow a blocked call once.
 - Sessions can provide a reviewer for tool prompts raised by the approval mode. Extensions can see which rule raised the prompt and whether the reviewer answered it ([#23647](https://github.com/can1357/oh-my-pi/pull/23647) by [@MilesCranmerBot](https://github.com/MilesCranmerBot)).
 - Added `encryptedReasoningTrace` to the `models.yml` compat overrides, so SubQ models served through a custom provider can opt into redacted `rt1` reasoning traces ([#23704](https://github.com/can1357/oh-my-pi/pull/23704) by [@RONNCC](https://github.com/RONNCC)).
 - In Tern, Switch model on an agent card accepts suffixes such as `:high:fast`. Select several running or queued agents to steer, stop, kill, or switch their models together.

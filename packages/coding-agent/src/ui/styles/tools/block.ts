@@ -32,7 +32,8 @@ import { imageLink, resultPictures } from "./file-common";
 import { bodySpans, paintPresenterRows } from "../figures/presented";
 import { type HubRecentLine, recentActivityRow } from "../pickers/agent-hub";
 import { isActive } from "./frame";
-import { lookFor, type ToolProps, toolProps } from "./look";
+import { autoReviewMarkRows } from "./auto-review";
+import { isExpanded, lookFor, type ToolProps, toolProps } from "./look";
 
 /** `cx` with some fields replaced (its getters keep reading the paint environment). */
 function withContext(
@@ -254,7 +255,14 @@ function linkImagePlaceholders(node: UiNode, cx: PaintContext, block: Block): Bl
 
 /** The look's rows (a boxed look in its tinted box), without margins; image placeholders linked. */
 function paintLook(node: UiNode, cx: PaintContext): Block {
-	return linkImagePlaceholders(node, cx, withPictures(node, cx, paintLookRows(node, cx)));
+	const block = paintLookRows(node, cx);
+	const props = toolProps(node);
+	const mark = props.term?.autoReview;
+	const marked =
+		mark && block.rows.length > 0
+			? { ...block, rows: [...block.rows, ...autoReviewMarkRows(mark, isExpanded(props), cx)] }
+			: block;
+	return linkImagePlaceholders(node, cx, withPictures(node, cx, marked));
 }
 
 function paintLookRows(node: UiNode, cx: PaintContext): Block {

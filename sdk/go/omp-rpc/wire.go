@@ -5112,6 +5112,182 @@ func (v TodoUpdatedEvent) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"todo_updated"`, nil)
 }
 
+// The auto reviewer's verdict on one tool call.
+type AutoReviewVerdict struct {
+	// `ask` hands the call to a person, or refuses it when nobody can be asked.
+	Outcome AutoReviewVerdictOutcome `json:"outcome"`
+	// How the verdict was reached; `failure` means the reviewer could not judge and the call failed closed.
+	Source        AutoReviewVerdictSource         `json:"source"`
+	Rationale     string                          `json:"rationale"`
+	DurationMs    int64                           `json:"durationMs"`
+	Risk          *AutoReviewVerdictRisk          `json:"risk,omitempty"`
+	Authorization *AutoReviewVerdictAuthorization `json:"authorization,omitempty"`
+	// `provider/id` of the model that judged.
+	Model *string `json:"model,omitempty"`
+}
+
+func (v *AutoReviewVerdict) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "AutoReviewVerdict", v.decodeFrom)
+}
+
+func (v *AutoReviewVerdict) decodeFrom(raw map[string]json.RawMessage) error {
+	var out AutoReviewVerdict
+	d := fieldDecoder{raw: raw, owner: "AutoReviewVerdict"}
+	d.required("outcome", &out.Outcome)
+	d.required("source", &out.Source)
+	d.required("rationale", &out.Rationale)
+	d.required("durationMs", &out.DurationMs)
+	d.optional("risk", &out.Risk)
+	d.optional("authorization", &out.Authorization)
+	d.optional("model", &out.Model)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type AutoReviewVerdictOutcome string
+
+const (
+	AutoReviewVerdictOutcomeAllow AutoReviewVerdictOutcome = "allow"
+	AutoReviewVerdictOutcomeDeny  AutoReviewVerdictOutcome = "deny"
+	AutoReviewVerdictOutcomeAsk   AutoReviewVerdictOutcome = "ask"
+)
+
+func (v *AutoReviewVerdictOutcome) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "AutoReviewVerdictOutcome")
+	if err != nil {
+		return err
+	}
+	switch value := AutoReviewVerdictOutcome(s); value {
+	case AutoReviewVerdictOutcomeAllow, AutoReviewVerdictOutcomeDeny, AutoReviewVerdictOutcomeAsk:
+		*v = value
+		return nil
+	}
+	return unknownValue("AutoReviewVerdictOutcome", s)
+}
+
+type AutoReviewVerdictSource string
+
+const (
+	AutoReviewVerdictSourceFast     AutoReviewVerdictSource = "fast"
+	AutoReviewVerdictSourceReasoned AutoReviewVerdictSource = "reasoned"
+	AutoReviewVerdictSourceCache    AutoReviewVerdictSource = "cache"
+	AutoReviewVerdictSourceBreaker  AutoReviewVerdictSource = "breaker"
+	AutoReviewVerdictSourceFailure  AutoReviewVerdictSource = "failure"
+)
+
+func (v *AutoReviewVerdictSource) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "AutoReviewVerdictSource")
+	if err != nil {
+		return err
+	}
+	switch value := AutoReviewVerdictSource(s); value {
+	case AutoReviewVerdictSourceFast, AutoReviewVerdictSourceReasoned, AutoReviewVerdictSourceCache, AutoReviewVerdictSourceBreaker, AutoReviewVerdictSourceFailure:
+		*v = value
+		return nil
+	}
+	return unknownValue("AutoReviewVerdictSource", s)
+}
+
+type AutoReviewVerdictRisk string
+
+const (
+	AutoReviewVerdictRiskLow      AutoReviewVerdictRisk = "low"
+	AutoReviewVerdictRiskMedium   AutoReviewVerdictRisk = "medium"
+	AutoReviewVerdictRiskHigh     AutoReviewVerdictRisk = "high"
+	AutoReviewVerdictRiskCritical AutoReviewVerdictRisk = "critical"
+)
+
+func (v *AutoReviewVerdictRisk) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "AutoReviewVerdictRisk")
+	if err != nil {
+		return err
+	}
+	switch value := AutoReviewVerdictRisk(s); value {
+	case AutoReviewVerdictRiskLow, AutoReviewVerdictRiskMedium, AutoReviewVerdictRiskHigh, AutoReviewVerdictRiskCritical:
+		*v = value
+		return nil
+	}
+	return unknownValue("AutoReviewVerdictRisk", s)
+}
+
+type AutoReviewVerdictAuthorization string
+
+const (
+	AutoReviewVerdictAuthorizationNone   AutoReviewVerdictAuthorization = "none"
+	AutoReviewVerdictAuthorizationLow    AutoReviewVerdictAuthorization = "low"
+	AutoReviewVerdictAuthorizationMedium AutoReviewVerdictAuthorization = "medium"
+	AutoReviewVerdictAuthorizationHigh   AutoReviewVerdictAuthorization = "high"
+)
+
+func (v *AutoReviewVerdictAuthorization) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "AutoReviewVerdictAuthorization")
+	if err != nil {
+		return err
+	}
+	switch value := AutoReviewVerdictAuthorization(s); value {
+	case AutoReviewVerdictAuthorizationNone, AutoReviewVerdictAuthorizationLow, AutoReviewVerdictAuthorizationMedium, AutoReviewVerdictAuthorizationHigh:
+		*v = value
+		return nil
+	}
+	return unknownValue("AutoReviewVerdictAuthorization", s)
+}
+
+// Brackets one auto review of a tool call (`tools.approvalMode: auto-review`).
+type AutoReviewEvent struct {
+	Phase      AutoReviewEventPhase `json:"phase"`
+	ToolCallID string               `json:"toolCallId"`
+	ToolName   string               `json:"toolName"`
+	// Present on `end`.
+	Verdict *AutoReviewVerdict `json:"verdict,omitempty"`
+}
+
+func (v *AutoReviewEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "AutoReviewEvent", v.decodeFrom)
+}
+
+func (v *AutoReviewEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out AutoReviewEvent
+	d := fieldDecoder{raw: raw, owner: "AutoReviewEvent"}
+	d.constant("type", "auto_review")
+	d.required("phase", &out.Phase)
+	d.required("toolCallId", &out.ToolCallID)
+	d.required("toolName", &out.ToolName)
+	d.optional("verdict", &out.Verdict)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v AutoReviewEvent) MarshalJSON() ([]byte, error) {
+	type plain AutoReviewEvent
+	return encodeObject(plain(v), `"type":"auto_review"`, nil)
+}
+
+type AutoReviewEventPhase string
+
+const (
+	AutoReviewEventPhaseStart AutoReviewEventPhase = "start"
+	AutoReviewEventPhaseEnd   AutoReviewEventPhase = "end"
+)
+
+func (v *AutoReviewEventPhase) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "AutoReviewEventPhase")
+	if err != nil {
+		return err
+	}
+	switch value := AutoReviewEventPhase(s); value {
+	case AutoReviewEventPhaseStart, AutoReviewEventPhaseEnd:
+		*v = value
+		return nil
+	}
+	return unknownValue("AutoReviewEventPhase", s)
+}
+
 type IrcMessageEvent struct {
 	Message CustomMessage `json:"message"`
 }
@@ -5300,6 +5476,7 @@ func (TtsrTriggeredEvent) isRpcAgentEvent()          {}
 func (TodoReminderEvent) isRpcAgentEvent()           {}
 func (TodoAutoClearEvent) isRpcAgentEvent()          {}
 func (TodoUpdatedEvent) isRpcAgentEvent()            {}
+func (AutoReviewEvent) isRpcAgentEvent()             {}
 func (IrcMessageEvent) isRpcAgentEvent()             {}
 func (NoticeEvent) isRpcAgentEvent()                 {}
 func (ThinkingLevelChangedEvent) isRpcAgentEvent()   {}
@@ -5388,6 +5565,8 @@ func (v *RpcAgentEvent) decodeFrom(raw map[string]json.RawMessage) error {
 		value, err = decodeVariant[TodoAutoClearEvent](raw)
 	case "todo_updated":
 		value, err = decodeVariant[TodoUpdatedEvent](raw)
+	case "auto_review":
+		value, err = decodeVariant[AutoReviewEvent](raw)
 	case "irc_message":
 		value, err = decodeVariant[IrcMessageEvent](raw)
 	case "notice":
@@ -7658,6 +7837,7 @@ func (TtsrTriggeredEvent) isRpcNotification()           {}
 func (TodoReminderEvent) isRpcNotification()            {}
 func (TodoAutoClearEvent) isRpcNotification()           {}
 func (TodoUpdatedEvent) isRpcNotification()             {}
+func (AutoReviewEvent) isRpcNotification()              {}
 func (IrcMessageEvent) isRpcNotification()              {}
 func (NoticeEvent) isRpcNotification()                  {}
 func (ThinkingLevelChangedEvent) isRpcNotification()    {}
@@ -7787,6 +7967,8 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[TodoAutoClearEvent](raw)
 	case "todo_updated":
 		value, err = decodeVariant[TodoUpdatedEvent](raw)
+	case "auto_review":
+		value, err = decodeVariant[AutoReviewEvent](raw)
 	case "irc_message":
 		value, err = decodeVariant[IrcMessageEvent](raw)
 	case "notice":
@@ -7878,6 +8060,7 @@ func (TtsrTriggeredEvent) isRpcServerFrame()           {}
 func (TodoReminderEvent) isRpcServerFrame()            {}
 func (TodoAutoClearEvent) isRpcServerFrame()           {}
 func (TodoUpdatedEvent) isRpcServerFrame()             {}
+func (AutoReviewEvent) isRpcServerFrame()              {}
 func (IrcMessageEvent) isRpcServerFrame()              {}
 func (NoticeEvent) isRpcServerFrame()                  {}
 func (ThinkingLevelChangedEvent) isRpcServerFrame()    {}
@@ -8017,6 +8200,8 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[TodoAutoClearEvent](raw)
 	case "todo_updated":
 		value, err = decodeVariant[TodoUpdatedEvent](raw)
+	case "auto_review":
+		value, err = decodeVariant[AutoReviewEvent](raw)
 	case "irc_message":
 		value, err = decodeVariant[IrcMessageEvent](raw)
 	case "notice":

@@ -64,6 +64,7 @@ import {
 } from "./advisor/watchdog";
 import { AsyncJobManager, type AsyncJobManagerApi } from "./async";
 import { AutoLearnController, buildAutoLearnInstructions } from "./autolearn/controller";
+import type { AutoReviewDelegation } from "./auto-review/context";
 import { createAutoresearchExtension } from "./autoresearch";
 import { loadCapability, reset as resetCapabilities } from "./capability";
 import {
@@ -1292,6 +1293,9 @@ export interface CreateAgentSessionOptions {
 
 	/** Whether to auto-approve all tool calls (--auto-approve CLI flag). Default: false */
 	autoApprove?: boolean;
+
+	/** User instructions inherited from a parent in `auto-review` mode. See {@link AgentSession.autoReviewDelegation}. */
+	autoReviewDelegation?: AutoReviewDelegation;
 }
 
 /** Result from createAgentSession */
@@ -3140,6 +3144,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getActiveModel: () => agent?.state.model ?? model,
 			getThinkingLevel: () => session?.thinkingLevel,
 			getServiceTierByFamily: () => session?.serviceTierByFamily,
+			getAutoReviewDelegation: () => session?.autoReviewDelegation(),
 			getImageAttachments: () => session?.getImageAttachments() ?? [],
 			resolveVideoAttachment: videoId => session?.resolveVideoAttachment(videoId),
 			getVideoInlineMediaBytes: () => session?.getVideoInlineMediaBytes() ?? 0,
@@ -5104,6 +5109,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 								: undefined,
 					])
 				: [];
+			const operatorInstructions = files?.appendSystemPromptFile ? fileAppend : options.appendSystemPrompt;
 			const appendPrompt = composeAppendPrompt(appendParts, fileAppend ?? options.appendSystemPrompt);
 			modelInstructions = await modelInstructionsLoad;
 			// Owned/in-band tool dialects (non-native) require the full functions-
@@ -5215,6 +5221,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				reactions: agentKind === "main" && options.hasUI === true && cfgTuiReactions.get(settings),
 				activeRepoContext,
 			});
+			if (operatorInstructions && defaultPrompt.sources) {
+				defaultPrompt.sources = { ...defaultPrompt.sources, operatorInstructions };
+			}
 
 			if (typeof options.systemPrompt !== "function") {
 				setPruneToolDescriptions(inlineToolDescriptors && defaultPrompt.toolCatalog !== undefined);
@@ -6262,6 +6271,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			extensionPaths,
 			disableExtensionDiscovery: options.disableExtensionDiscovery,
 			autoApprove: options.autoApprove,
+			autoReviewDelegation: options.autoReviewDelegation,
 			scoutAllowedBySpawnPolicy: isScoutSpawnable(undefined, options.spawns ?? "*"),
 			evalKernelOwnerId,
 			// Children borrow their parent's manager but never dispose it.

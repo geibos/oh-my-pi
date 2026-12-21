@@ -7,6 +7,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type {
 	ExtensionFormDialogResult,
 	ExtensionUIDialogOptions,
@@ -115,6 +116,21 @@ afterEach(() => {
 });
 
 describe("AskTool form dialog", () => {
+	it("does not journal extra form data outside auto review", async () => {
+		const sessionManager = SessionManager.inMemory();
+		await ask({ formDialog: async () => ({ data: { store: "redis" } }) }, DB_FORM, { sessionManager });
+		expect(sessionManager.getBranchView()).toEqual([]);
+	});
+
+	it("keeps the journal quiet when auto-approve overrides auto review", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const settings = Settings.isolated({ "tools.approvalMode": "auto-review", "ask.notify": "off" });
+		const tool = new AskTool(createSession({ sessionManager, settings }));
+		const context = createContext({ formDialog: async () => ({ data: { store: "redis" } }) });
+		await tool.execute("ask", { html: DB_FORM }, undefined, undefined, { ...context, autoApprove: true });
+		expect(sessionManager.getBranchView()).toEqual([]);
+	});
+
 	it("returns JSON and field labels, keeping normalized option notes separate", async () => {
 		const data = { store: "redis", ttl: 7 };
 		const note = {
