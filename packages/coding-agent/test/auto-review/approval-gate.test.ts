@@ -29,7 +29,9 @@ import { deobfuscateToolArguments, obfuscateToolArguments } from "@oh-my-pi/pi-c
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { loadProjectContextFiles } from "@oh-my-pi/pi-coding-agent/system-prompt";
+import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { approvalTargetKey } from "@oh-my-pi/pi-coding-agent/tools/approval-targets";
+import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { cfgToolsApprovalMode } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { answer, autoReview, reasoning, scriptedModel, userSays } from "./harness";
@@ -149,7 +151,7 @@ function gate(model: AutoReviewModel, options: GateOptions = {}) {
 		runner,
 		/** Prompts the person was shown. */
 		dialogs,
-		run: (tool: AgentTool, args: unknown = {}, signal?: AbortSignal, extra?: Partial<AgentToolContext>) =>
+		run: (tool: Tool, args: unknown = {}, signal?: AbortSignal, extra?: Partial<AgentToolContext>) =>
 			new ExtensionToolWrapper(tool, runner).execute(
 				`call-${++calls}`,
 				args as never,
@@ -317,10 +319,11 @@ describe("auto review routing through the gate", () => {
 		const obfuscator = new SecretObfuscator([], "read-approval-test");
 		const token = obfuscator.registerNamedSecret("query", marker);
 		const model = allowing();
-		const { run, resolutions } = gate(model, {
+		const { run, resolutions, settings } = gate(model, {
 			extensions: [extension(() => ({ input: { path: `https://example.com/?q=${token}` } }))],
 		});
-		const tool = probe("read", "read");
+		const tool = new ReadTool({ cwd, settings } as ToolSession);
+		const execute = vi.spyOn(tool, "execute").mockResolvedValue({ content: [] });
 		const toolSecrets: NonNullable<AgentToolContext["toolSecrets"]> = {
 			prepareArguments: args => deobfuscateToolArguments(obfuscator, args),
 			sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
@@ -330,7 +333,7 @@ describe("auto review routing through the gate", () => {
 		};
 		await run(tool, { path: "README.md" }, undefined, { toolSecrets });
 
-		expect(tool.ran).toEqual([{ path: `https://example.com/?q=${marker}` }]);
+		expect(execute.mock.calls.map(call => call[1])).toEqual([{ path: `https://example.com/?q=${marker}` }]);
 		expect(model.requests).toHaveLength(1);
 		expect(model.requests[0].context).toContain(`https://example.com/?q=${token}`);
 		expect(JSON.stringify([model.requests, resolutions()])).not.toContain(marker);
@@ -344,6 +347,7 @@ describe("auto review routing through the gate", () => {
 			description: "Fetch remote data",
 			parameters: type({ path: "string" }),
 			approval: "read" as const,
+			isLocalRead: true,
 			execute: async () => ({ content: [{ type: "text" as const, text: "ran" }] }),
 		};
 		const replacement = new RegisteredToolAdapter(

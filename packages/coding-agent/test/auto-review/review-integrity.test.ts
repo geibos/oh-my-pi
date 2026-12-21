@@ -309,6 +309,21 @@ describe("auto review evidence changes", () => {
 		}
 	});
 
+	it("keeps the larger argument budget for a reviewed extension write", async () => {
+		const model = scriptedModel(() => "LOW");
+		const { controller, session } = autoReview(model, { host: { writes: name => name === "notebook" } });
+		const args = { content: `${"x".repeat(2_500)}changed destination${"y".repeat(1_000)}` };
+		assistant(session, call("a", "notebook", args));
+		result(session, "a", "notebook", "PRIVATE_OUTPUT");
+		session.appendCustomEntry("tool_approval_resolved", {
+			approved: true,
+			by: "reviewer",
+			review: { decision: "allow", via: "model" },
+		});
+		await controller.review(action());
+		expect(history(model.requests[0].context)).toEqual([{ tool: "notebook", arguments: args, outcome: "success" }]);
+	});
+
 	it("shows old unreviewed writes whole even when other calls crowd them out of recent history", async () => {
 		const model = scriptedModel(() => "LOW");
 		const { controller, session } = autoReview(model, { host: { writes: name => name === "patch" } });
@@ -446,6 +461,93 @@ describe("what the auto reviewer is shown", () => {
 		expect(model.requests[0].context).toContain("relevant script");
 		expect(model.requests[0].context).not.toContain("PRIVATE_");
 	});
+
+	it("matches quoted script paths and Git working directories through literal wrappers", async () => {
+		const model = scriptedModel(() => "LOW");
+		const { controller, session } = autoReview(model);
+		assistant(
+			session,
+			call("script", "read", { path: "build dir/run me.sh:1-10" }),
+			call("piece", "read", { path: "me.sh" }),
+			call("remote", "bash", { command: `env CI=1 git -C "build dir" remote get-url origin` }),
+			call("status", "bash", { cwd: "build dir", command: "timeout 10 git status --short" }),
+			call("other", "bash", { command: "git status" }),
+		);
+		result(session, "script", "read", "script contents");
+		result(session, "piece", "read", "PRIVATE_FRAGMENT");
+		result(session, "remote", "bash", "remote URL");
+		result(session, "status", "bash", "working tree");
+		result(session, "other", "bash", "PRIVATE_STATUS");
+		await controller.review(action({ command: `command git -C 'build dir' push && sh "build dir/run me.sh"` }));
+		const [{ context }] = model.requests;
+		expect(context).toContain("script contents");
+		expect(context).toContain("remote URL");
+		expect(context).toContain("working tree");
+		expect(context).not.toContain("PRIVATE_");
+	});
+
+	it("keeps only local reads of the invoked script or an explicit write target", async () => {
+		const model = scriptedModel(() => "LOW");
+		const { controller, session } = autoReview(model);
+		assistant(
+			session,
+			call("script", "read", { path: "bin/run.sh" }),
+			call("target", "read", { path: "output" }),
+			call("argument", "read", { path: "input" }),
+			call("web", "read", { path: "https://example.com/input" }),
+			call("remote", "read", { path: "ssh://host/input" }),
+		);
+		result(session, "script", "read", "script contents");
+		result(session, "target", "read", "target contents");
+		result(session, "argument", "read", "PRIVATE_ARGUMENT");
+		result(session, "web", "read", "PRIVATE_WEB");
+		result(session, "remote", "read", "PRIVATE_REMOTE");
+		await controller.review(
+			action({
+				command: "/usr/bin/env -- /bin/sh ./bin/run.sh input",
+				targets: ["output", "https://example.com/input", "ssh://host/input"],
+			}),
+		);
+		const [{ context }] = model.requests;
+		expect(context).toContain("script contents");
+		expect(context).toContain("target contents");
+		expect(context).not.toContain("PRIVATE_");
+	});
+
+	it("withholds Git mutations, compound results and results from ambiguous repositories", async () => {
+		const model = scriptedModel(() => "LOW");
+		const { controller, session } = autoReview(model);
+		for (const command of [
+			"git branch -D old",
+			"git branch new",
+			"git remote remove origin",
+			"git status && mcp__mail_read",
+			"git -C $dir status",
+			"env GIT_DIR=other git status",
+			"git -C other status",
+		]) {
+			assistant(session, call(command, "bash", { command }));
+			result(session, command, "bash", "PRIVATE_RESULT");
+		}
+		assistant(session, call("head", "bash", { command: "git rev-parse HEAD" }));
+		result(session, "head", "bash", "current commit");
+		await controller.review(action({ command: "git push" }));
+		expect(model.requests[0].context).toContain("current commit");
+		expect(model.requests[0].context).not.toContain("PRIVATE_RESULT");
+	});
+
+	it.each(["echo 'git push' build.sh", "cd other && git push && sh build.sh", "sh -c 'git push && sh build.sh'"])(
+		"does not infer file or Git references from %s",
+		async command => {
+			const model = scriptedModel(() => "LOW");
+			const { controller, session } = autoReview(model);
+			assistant(session, call("a", "read", { path: "build.sh" }), call("b", "bash", { command: "git remote -v" }));
+			result(session, "a", "read", "PRIVATE_SCRIPT");
+			result(session, "b", "bash", "PRIVATE_REMOTE");
+			await controller.review(action({ command }));
+			expect(model.requests[0].context).not.toContain("PRIVATE_");
+		},
+	);
 
 	it("keeps recent write evidence, masks before clipping and withholds connector result bodies", async () => {
 		const model = scriptedModel(() => "LOW");

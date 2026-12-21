@@ -498,6 +498,7 @@ export function takeAskReanswer(result: AgentToolResult<AskToolDetails>): AskSub
 export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, FileTouchingTool {
 	readonly name = "ask";
 	readonly approval = "read" as const;
+	readonly isLocalRead = true;
 	/** Touches no file: later edits run while the user answers. */
 	touchedFiles(): readonly string[] {
 		return [];

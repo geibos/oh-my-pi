@@ -68,7 +68,6 @@ import {
 } from "./approval-targets";
 import { extractUriScheme } from "../internal-urls/parse";
 import { InternalUrlRouter } from "../internal-urls/router";
-import { globSearchPath } from "./details/glob";
 import { isReadableUrlPath } from "./details/read";
 import type { FileTouchingTool } from "./earlier-calls";
 import { expandTilde, normalizePathLikeInput, resolveToCwd } from "./path-utils";
@@ -99,6 +98,8 @@ type ApprovalSubject = Pick<
 > &
 	Partial<FileTouchingTool> & {
 		readonly sourceInfo?: Pick<SourceInfo, "source">;
+		/** Only built-in read-tier calls with a known local destination may skip auto review. */
+		readonly isLocalRead?: true | ((args: unknown) => boolean);
 		/** All files a write may modify, including containers named through selectors. */
 		writeTargets?(args: unknown): readonly string[] | undefined;
 		/**
@@ -366,34 +367,18 @@ export function approvalWrittenTargets(tool: ApprovalSubject, args: unknown): re
 	return (tool.touchedFiles(args) ?? []).filter(target => typeof target === "string" && target.length > 0);
 }
 
-const AUTO_REVIEW_READS: Record<string, "local" | "path"> = {
-	ask: "local",
-	todo: "local",
-	think: "local",
-	wait: "local",
-	yield: "local",
-	context_notes: "local",
-	// Read-tier bash only dispatches tool commands. Each command has its own approval gate.
-	bash: "local",
-	lsp: "local",
-	debug: "local",
-	resolve: "local",
-	reject: "local",
-	propose: "local",
-	read: "path",
-	grep: "path",
-	ast_grep: "path",
-	glob: "path",
-	find: "path",
-	video_read: "path",
-};
-
 function isLocalRead(tool: ApprovalSubject, args: unknown): boolean {
 	if (tool.sourceInfo && tool.sourceInfo.source !== "builtin") return false;
-	const kind = AUTO_REVIEW_READS[tool.name];
-	if (kind !== "path") return kind === "local";
-	const raw = tool.name === "glob" ? globSearchPath(args) : isRecord(args) ? (args.path ?? args.paths) : undefined;
-	if (raw === undefined) return true;
+	const local = tool.isLocalRead;
+	return local === true || (typeof local === "function" && local(args) === true);
+}
+
+/** A search without a path starts in the session directory. */
+export function isLocalSearch(args: unknown): boolean {
+	return isRecord(args) && isLocalReadPath(args.path ?? args.paths ?? ".");
+}
+
+export function isLocalReadPath(raw: unknown): boolean {
 	if (typeof raw !== "string" && !Array.isArray(raw)) return false;
 	// Cached approval deliberately omits public web targets. Inspect the paths before that filtering.
 	const router = InternalUrlRouter.instance();

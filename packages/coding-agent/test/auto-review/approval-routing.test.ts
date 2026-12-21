@@ -2,8 +2,17 @@ import { describe, expect, it } from "bun:test";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentTool, ToolApproval, ToolTier } from "@oh-my-pi/pi-agent-core";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import {
+	BUILTIN_TOOLS,
+	createToolCommandState,
+	HIDDEN_TOOLS,
+	type Tool,
+	type ToolSession,
+} from "@oh-my-pi/pi-coding-agent/tools";
 import { type ApprovalMode, resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { approvalTargetKey } from "@oh-my-pi/pi-coding-agent/tools/approval-targets";
+import { GlobTool } from "@oh-my-pi/pi-coding-agent/tools/glob";
 import { isRecord } from "@oh-my-pi/pi-utils";
 
 // Resolution never touches the disk. The directory sits outside the OS temp directory, which `auto` also trusts.
@@ -36,7 +45,7 @@ function pathTool(tier: ToolTier): AgentTool {
 const outside = () => path.join(os.homedir(), ".zshrc");
 
 function resolve(
-	subject: AgentTool,
+	subject: Tool,
 	args: unknown = {},
 	options: {
 		mode?: ApprovalMode;
@@ -58,16 +67,35 @@ function resolve(
 }
 
 describe("auto review routing", () => {
+	const session: ToolSession = {
+		cwd,
+		hasUI: true,
+		getSessionFile: () => null,
+		getSessionSpawns: () => "*",
+		settings: Settings.isolated(),
+		isToolActive: name => name === "bash",
+	};
+	session.toolCommands = createToolCommandState(session, new Map(), new Set());
+	const factories = { ...BUILTIN_TOOLS, ...HIDDEN_TOOLS };
+	async function builtin(name: keyof typeof factories) {
+		const subject = await factories[name](session);
+		if (!subject) throw new Error(`Missing built-in ${name}`);
+		return subject;
+	}
+
 	it.each([
 		["read", { path: "src/a.ts:10-25" }],
 		["read", { path: "local://notes.md;help://read" }],
 		["grep", { pattern: "https://example.com", path: "src" }],
+		["ast_grep", { pat: "log($A)" }],
 		["glob", { pattern: "*.ts" }],
+		["find", { query: "where is parsing?", grep_keywords: [] }],
+		["video_read", { action: "metadata", video_id: "video-1" }],
 		["ask", {}],
 		["todo", {}],
-		["bash", { command: "mounted_tool --help" }],
-	] as const)("runs a local read-tier %s without review", (name, args) => {
-		expect(resolve(tool(name, "read"), args)).toEqual({ policy: "allow", source: "mode" });
+		["bash", { command: 'reject "wrong file"' }],
+	] as const)("runs a local read-tier %s without review", async (name, args) => {
+		expect(resolve(await builtin(name), args)).toEqual({ policy: "allow", source: "mode" });
 	});
 
 	it.each([
@@ -79,11 +107,20 @@ describe("auto review routing", () => {
 		["read", { path: "custom://server/data" }],
 		["grep", { path: '["src","https:\\/\\/example.com"]' }],
 		["ast_grep", { paths: ["src", "https:/example.com"] }],
+		["glob", { path: "src", pattern: "*.ts;pr://12" }],
+		["find", { path: "mcp://server/data" }],
 		["web_search", { query: "private query" }],
-		["github", { op: "get_issue" }],
-		["external_lookup", { path: "src/a.ts" }],
-	] as const)("reviews a remote or unfamiliar read-tier %s", (name, args) => {
-		expect(resolve(tool(name, "read"), args)).toEqual({ policy: "prompt", source: "mode" });
+	] as const)("reviews a remote read-tier %s", async (name, args) => {
+		expect(resolve(await builtin(name), args)).toEqual({ policy: "prompt", source: "mode" });
+	});
+
+	it.each(["read", "ask", "bash", "github", "external_lookup"])("reviews an undeclared read named %s", name => {
+		expect(resolve(tool(name, "read"), { path: "src/a.ts" })).toEqual({ policy: "prompt", source: "mode" });
+	});
+
+	it("reviews a glob delegated to a custom filesystem even with a relative path", () => {
+		const glob = new GlobTool(session, { operations: { exists: () => true, glob: () => [] } });
+		expect(resolve(glob, { path: "src" })).toEqual({ policy: "prompt", source: "mode" });
 	});
 
 	it.each([

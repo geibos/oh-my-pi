@@ -9,9 +9,10 @@
 </message>
 {% endfor %}{% if noUserMessages %}(none available)
 {% endif %}</user_messages>
-{% if userAnswers %}
+{% if userAnswers or omittedAnswers %}
 <user_answers>
-{{ userAnswers }}
+{% if omittedAnswers %}(Earlier submissions omitted for length. Infer no permission from omitted answers.)
+{% endif %}{{ userAnswers }}
 </user_answers>
 {% endif %}
 <instruction_files>

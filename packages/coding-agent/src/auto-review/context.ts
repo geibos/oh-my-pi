@@ -5,6 +5,7 @@
  */
 import * as path from "node:path";
 import type { AgentMessage, ToolTier } from "@oh-my-pi/pi-agent-core";
+import { analyzeBashApproval, type ApprovalSimpleCommand } from "@oh-my-pi/pi-natives";
 import {
 	escapeXmlAttribute,
 	escapeXmlText,
@@ -14,6 +15,7 @@ import {
 	stableStringifyJson,
 } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
+import omittedTemplate from "../prompts/auto-review/omitted.md" with { type: "text" };
 import reviewTemplate from "../prompts/auto-review/review.md" with { type: "text" };
 import { deepWalkStrings } from "../secrets/placeholder-scan";
 import type { SessionEntry } from "../session/session-entries";
@@ -42,6 +44,7 @@ export interface AutoReviewDelegation {
 	userMessages: string[];
 	/** Confirmed root submissions as redacted JSON lines, numbered against the inherited messages. */
 	userAnswers?: string;
+	omittedAnswers?: boolean;
 	instructions: AutoReviewInstructionFile[];
 }
 
@@ -106,14 +109,14 @@ const HISTORY_BUDGET_CHARS = 24_000;
 const UNREVIEWED_WRITES_BUDGET_CHARS = 96_000;
 const PROPOSAL_BUDGET_CHARS = 8_000;
 const SUMMARY_MAX_CHARS = 160;
+const CLIP_MARKER = `\n${prompt.render(omittedTemplate).trim()}\n`;
 
 /** `text` cut to `max` characters, keeping its head and its tail: a request often ends on its limits. */
 function clip(text: string, max: number): string {
 	if (text.length <= max) return text;
-	const marker = "\n[… omitted …]\n";
-	if (max <= marker.length) return marker.slice(0, max);
-	const tail = Math.floor((max - marker.length) / 4);
-	return text.slice(0, max - marker.length - tail) + marker + text.slice(text.length - tail);
+	if (max <= CLIP_MARKER.length) return CLIP_MARKER.slice(0, max);
+	const tail = Math.floor((max - CLIP_MARKER.length) / 4);
+	return text.slice(0, max - CLIP_MARKER.length - tail) + CLIP_MARKER + text.slice(text.length - tail);
 }
 
 function messageText(content: unknown): string {
@@ -136,7 +139,8 @@ interface Proposal {
 interface ToolEvidence {
 	tool: string;
 	args: Record<string, unknown>;
-	unreviewed?: boolean;
+	write: boolean;
+	unreviewed: boolean;
 	result?: Extract<AgentMessage, { role: "toolResult" }>;
 }
 
@@ -237,7 +241,7 @@ function readTranscript(
 						if (write) lastWrite = entry.id;
 						const unreviewed = index > reviewedThrough && write;
 						if (pending && !unreviewed) continue;
-						const call = { tool: block.name, args: block.arguments, unreviewed };
+						const call = { tool: block.name, args: block.arguments, write, unreviewed };
 						calls.set(block.id, call);
 						history.push(call);
 					} else if (!pending && block.type === "text" && block.text.trim()) {
@@ -253,7 +257,7 @@ function readTranscript(
 				if (!call || call.tool !== message.toolName) continue;
 				call.result = message;
 				calls.delete(message.toolCallId);
-				if (writes(call.tool)) lastWrite = entry.id;
+				if (call.write) lastWrite = entry.id;
 			}
 		}
 		if (!userText?.trim()) continue;
@@ -305,7 +309,7 @@ function budgetAnswers(
 	submissions: Transcript["userAnswers"],
 	redact: (text: string) => string,
 	inheritedMessages?: readonly { index: number }[],
-): string {
+) {
 	const lines: string[] = [];
 	let room = USER_ANSWERS_BUDGET_CHARS;
 	for (let i = submissions.length - 1; i >= 0; i--) {
@@ -317,13 +321,10 @@ function budgetAnswers(
 			answers: deepWalkStrings(answers, text => sanitizeText(redact(text))),
 		});
 		room -= line.length + 1;
-		if (room < 0) {
-			lines.push("(Earlier submissions omitted for length. Infer no permission from omitted answers.)");
-			break;
-		}
+		if (room < 0) break;
 		lines.push(line);
 	}
-	return lines.reverse().join("\n");
+	return { userAnswers: lines.reverse().join("\n"), omittedAnswers: lines.length < submissions.length };
 }
 
 function budgetInstructions(files: readonly AutoReviewInstructionFile[], redact: (text: string) => string) {
@@ -368,29 +369,103 @@ export function autoReviewDelegation(sources: AutoReviewContextSources): AutoRev
 	return {
 		operatorInstructions: operatorText(sources.operatorInstructions, redact),
 		userMessages: messages.map(message => message.text),
-		userAnswers: budgetAnswers(transcript.userAnswers, redact, messages),
+		...budgetAnswers(transcript.userAnswers, redact, messages),
 		instructions: budgetInstructions(sources.instructionFiles, redact),
 		proposals: proposals.reverse(),
 	};
 }
 
-function resultExcerpt(call: ToolEvidence, action: AutoReviewAction, redact: (text: string) => string) {
+function gitInspection(argv: string[], index: number): boolean {
+	const subcommand = argv[index];
+	if (subcommand === "status" || subcommand === "rev-parse") return true;
+	if (subcommand !== "remote" && subcommand !== "branch") return false;
+	const next = argv[index + 1];
+	if (next === undefined || (subcommand === "remote" && next === "get-url")) return true;
+	if (index + 2 !== argv.length) return false;
+	return subcommand === "remote"
+		? next === "-v" || next === "--verbose"
+		: ["--show-current", "--list", "-a", "-r", "-v", "-vv"].includes(next);
+}
+
+type ShellReference = { file: string } | { repo: string; inspection: boolean };
+
+function shellReference(simple: ApprovalSimpleCommand | undefined, cwd: string): ShellReference | undefined {
+	if (!simple?.strictlyLiteral || simple.assignNames.length) return;
+	const { argv } = simple;
+	let i = 0;
+	while (i < argv.length) {
+		const executable = argv[i++];
+		const dir = path.dirname(executable);
+		const name = dir === "/bin" || dir === "/usr/bin" ? path.basename(executable) : executable;
+		if (name === "env") {
+			if (argv[i] === "--") i++;
+			while (argv[i]?.startsWith("CI=") || argv[i]?.startsWith("LANG=") || argv[i]?.startsWith("LC_ALL=")) i++;
+		} else if (name === "timeout") {
+			const duration = argv[i++];
+			if (!duration || !(Number(duration.endsWith("s") ? duration.slice(0, -1) : duration) > 0)) return;
+		} else if (name === "command") {
+			if (argv[i] === "--") i++;
+		} else if (name === "git") {
+			while (argv[i] === "-C" && argv[i + 1] !== undefined) {
+				cwd = path.resolve(cwd, argv[i + 1]);
+				i += 2;
+			}
+			if (!argv[i] || argv[i].startsWith("-")) return;
+			return { repo: cwd, inspection: gitInspection(argv, i) };
+		} else {
+			const script = ["sh", "bash", "zsh", "dash", "python", "python3", "node", "ruby", "perl"].includes(name)
+				? argv[i]
+				: executable.includes("/")
+					? executable
+					: undefined;
+			if (!script || script.startsWith("-")) return;
+			return { file: path.resolve(cwd, script) };
+		}
+	}
+}
+
+function shellReferences(args: unknown, cwd: string, single: boolean): ShellReference[] {
+	if (!isRecord(args) || typeof args.command !== "string") return [];
+	if (args.cwd !== undefined && typeof args.cwd !== "string") return [];
+	if (args.cwd) cwd = path.resolve(cwd, args.cwd);
+	const analysis = analyzeBashApproval(args.command);
+	if (!analysis.valid || analysis.hasControlChars || analysis.hasComment || analysis.restrictionIncomplete) return [];
+	if (analysis.single) {
+		const ref = shellReference(analysis.single, cwd);
+		return ref ? [ref] : [];
+	}
+	// A combined result cannot be attributed to one command. Only follow known pending clauses.
+	const refs: ShellReference[] = [];
+	if (!single && analysis.andChain) {
+		for (const clause of analysis.andChain) {
+			const ref = shellReference(clause.simple, cwd);
+			if (!ref) break;
+			refs.push(ref);
+		}
+	}
+	return refs;
+}
+
+function resultExcerpt(
+	call: ToolEvidence,
+	action: AutoReviewAction,
+	pending: () => ShellReference[],
+	redact: (text: string) => string,
+) {
 	if (!call.result) return;
-	const args = isRecord(action.args) ? action.args : {};
-	const command = action.toolName === "bash" && typeof args.command === "string" ? args.command : "";
-	const cwd = typeof args.cwd === "string" ? path.resolve(action.cwd, args.cwd) : action.cwd;
 	if (call.tool === "read") {
 		const file = call.args.path;
 		if (typeof file !== "string" || !file || file.includes("://") || isReadableUrlPath(file)) return;
 		const target = path.resolve(action.cwd, splitPathAndSel(file).path);
 		const referenced =
 			action.targets.some(name => path.resolve(action.cwd, name) === target) ||
-			command.split(/[\s"';&|()<>]+/).some(word => word && path.resolve(cwd, word) === target);
+			pending().some(ref => "file" in ref && ref.file === target);
 		if (!referenced) return;
 	} else if (call.tool === "bash") {
-		const prior = call.args.command;
-		if (typeof prior !== "string" || !/^\s*git\s+(?:status|remote|branch|rev-parse)\b[ \w./-]*$/.test(prior)) return;
-		if (!/\bgit\s/.test(command) || path.resolve(action.cwd, String(call.args.cwd ?? ".")) !== cwd) return;
+		if (!pending().some(ref => "repo" in ref)) return;
+		const [prior] = shellReferences(call.args, action.cwd, true);
+		if (!prior || !("repo" in prior) || !prior.inspection) return;
+		if (!pending().some(ref => "repo" in ref && ref.repo === prior.repo)) return;
 	} else return;
 	const text = call.result.content
 		.filter(block => block.type === "text")
@@ -406,6 +481,9 @@ function historyLines(
 	redact: (text: string) => string,
 ) {
 	const turns = new Set(userMessages.map(message => message.index));
+	let references: ShellReference[] | undefined;
+	const pending = () =>
+		(references ??= action.toolName === "bash" ? shellReferences(action.args, action.cwd, false) : []);
 	const lines: string[] = [];
 	let recent = HISTORY_BUDGET_CHARS;
 	let paired = PROPOSAL_BUDGET_CHARS;
@@ -422,16 +500,15 @@ function historyLines(
 		if (turn ? !turns.has(turn) || paired <= 0 : !unreviewed && recent <= 0) continue;
 		let record: unknown;
 		if ("tool" in item) {
-			const write = item.tool === "write" || item.tool === "edit" || item.tool === "ast_edit";
 			const args = deepWalkStrings(item.args, redact);
 			const json = unreviewed ? "" : JSON.stringify(args);
-			const max = write ? 8_000 : 2_000;
+			const max = item.write ? 8_000 : 2_000;
 			record = {
 				tool: clip(redact(item.tool), 160),
 				arguments: json.length <= max ? args : clip(json, max),
 				unreviewed: unreviewed || undefined,
 				outcome: !item.result ? "unknown" : item.result.isError ? "error" : "success",
-				result: resultExcerpt(item, action, redact),
+				result: resultExcerpt(item, action, pending, redact),
 			};
 		} else if ("assistant" in item) {
 			record = {
@@ -510,13 +587,13 @@ function renderReviewPrompt(
 		redact,
 	);
 	if (!Array.isArray(history)) return history;
+	const answers = subagent ? sources.delegation : budgetAnswers(transcript.userAnswers, redact);
 	const context = prompt.render(reviewTemplate, {
 		operatorInstructions: escaped(operatorText(authority?.operatorInstructions, redact) ?? ""),
 		userMessages,
 		omittedUserMessages: messages.length - userMessages.length,
-		userAnswers: escaped(
-			subagent ? (sources.delegation?.userAnswers ?? "") : budgetAnswers(transcript.userAnswers, redact),
-		),
+		userAnswers: escaped(answers?.userAnswers ?? ""),
+		omittedAnswers: answers?.omittedAnswers,
 		noUserMessages: userMessages.length === 0,
 		instructionFiles,
 		noInstructionFiles: instructionFiles.length === 0,

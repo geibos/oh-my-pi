@@ -96,6 +96,18 @@ describe("subagents under auto review", () => {
 		expect(context.split("<delegation>")[0]).not.toContain("Yes, publish.");
 	});
 
+	it("warns the child about omitted answers even when no complete submission fits", async () => {
+		const root = autoReview(scriptedModel(() => "LOW"));
+		const html = '<form><label>Publish?<input name="ship"></label></form>';
+		await submitForm(root.session, "first", html, { data: { ship: "Publish now." } });
+		await submitForm(root.session, "second", html, { data: { ship: `${"x".repeat(10_000)}No.` } });
+
+		const context = await reviewerContext(root.controller.delegation(), "Continue.");
+		const answers = context.split("<user_answers>")[1].split("</user_answers>")[0];
+		expect(answers).toContain("omitted");
+		expect(answers).not.toMatch(/Publish now|xxxx/);
+	});
+
 	it("hands what a subagent inherited on to its own subagents, not its assignment", () => {
 		const inherited: AutoReviewDelegation = { userMessages: ["Only touch the docs folder."], instructions: [] };
 		const child = autoReview(
