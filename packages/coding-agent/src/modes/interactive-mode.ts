@@ -8268,6 +8268,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#btwController.handleInject();
 	}
 
+	handleBtwFoldKey(): boolean {
+		return this.#btwController.handleFoldKey();
+	}
+
 	async handleBtwBranch(
 		question: string,
 		assistantMessage: AssistantMessage,

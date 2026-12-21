@@ -109,6 +109,7 @@ export function hotkeyGroups(keybindings: KeybindingsManager): HotkeyGroup[] {
 				},
 				{ keys: [act("app.history.search")], action: "Search prompt history" },
 				{ keys: [act("app.tools.expand")], action: "Toggle tool output expansion" },
+				{ keys: [act("app.btw.fold")], action: "Minimize / expand the latest aside or /btw note" },
 				{ keys: [act("app.tools.toggleVisibility")], action: "Cycle tool activity (detailed, concise, hidden)" },
 				{
 					keys: [act("app.links.hint")],
