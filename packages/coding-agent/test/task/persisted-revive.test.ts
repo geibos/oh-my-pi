@@ -933,13 +933,12 @@ describe("persisted subagent revival", () => {
 		const cwd = makeTempDir();
 		const ref = createRef(await createPersistedSession(cwd));
 		let instruction = "Inspect the tests.";
-		const revive = await reviverFor(cwd, ref, {
-			autoReviewDelegation: () => ({ userMessages: [instruction], instructions: [] }),
-		});
+		const said = (text: string) => ({ entries: [{ author: "user" as const, label: "user", text }] });
+		const revive = await reviverFor(cwd, ref, { autoReviewDelegation: () => said(instruction) });
 		instruction = "Only read the docs.";
 		await revive(ref);
 		expect(cfgToolsApprovalMode.get(revivedSettings(created))).toBe("auto-review");
-		expect(created.options?.autoReviewDelegation?.userMessages).toEqual(["Only read the docs."]);
+		expect(created.options?.autoReviewDelegation).toEqual(said("Only read the docs."));
 	});
 
 	it("restores the persisted per-agent advisor opt-in on cold revival", async () => {

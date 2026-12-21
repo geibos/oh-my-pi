@@ -1380,6 +1380,10 @@ export class ApprovalBroker {
 			throw error;
 		}
 		const approved = outcome.answer !== "deny";
+		// Without `ui` nobody can ever lift the limit, so it costs one call instead of the rest of the turn.
+		// A session switch retires the reviewer whose limit this answers.
+		if ((approved || !ui) && outcome.review?.via === "limit" && reporting.reviewer?.() === reviewer)
+			reviewer?.limitLifted?.();
 		const deniedBy =
 			ui || outcome.by === "reviewer"
 				? `denied by ${outcome.by === "local" ? "user" : outcome.by}`

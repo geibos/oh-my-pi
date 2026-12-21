@@ -4932,14 +4932,14 @@
 				},
 				"source": {
 					"enum": [
-						"fast",
-						"reasoned",
+						"model",
 						"cache",
 						"breaker",
+						"timeout",
 						"failure"
 					],
 					"type": "string",
-					"description": "How the verdict was reached; `failure` means the reviewer could not judge and the call failed closed."
+					"description": "How the verdict was reached. With `timeout` and `failure` the reviewer could not judge and the call failed closed; `breaker` is a denial limit."
 				},
 				"rationale": {
 					"type": "string"
@@ -4958,7 +4958,7 @@
 				},
 				"authorization": {
 					"enum": [
-						"none",
+						"unknown",
 						"low",
 						"medium",
 						"high"

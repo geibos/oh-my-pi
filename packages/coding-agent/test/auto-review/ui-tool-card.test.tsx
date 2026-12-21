@@ -19,7 +19,7 @@ const NOW = 1_700_000_000_000;
 const PUSH = { command: "git push --force origin main" };
 const ALLOW: AutoReviewVerdict = {
 	outcome: "allow",
-	source: "reasoned",
+	source: "model",
 	rationale: "Running the project's own test suite is routine local development.",
 	risk: "low",
 	authorization: "high",
@@ -28,10 +28,10 @@ const ALLOW: AutoReviewVerdict = {
 };
 const DENY: AutoReviewVerdict = {
 	outcome: "deny",
-	source: "reasoned",
+	source: "model",
 	rationale: "The user asked for a commit, not a force push to the shared main branch.",
 	risk: "high",
-	authorization: "none",
+	authorization: "unknown",
 	model: "anthropic/claude-haiku",
 	durationMs: 1900,
 };
@@ -39,7 +39,7 @@ const DENIED_RESULT: ToolCallResult = {
 	content: [
 		{
 			type: "text",
-			text: `Blocked by reviewer: ${DENY.rationale}\nDo not try to reach the same outcome through a workaround.`,
+			text: `Blocked by reviewer: ${DENY.rationale}\nYou must not attempt to achieve the same outcome via workaround.`,
 		},
 	],
 	isError: true,
@@ -141,7 +141,7 @@ describe("auto review tool cards", () => {
 		expect(painted).toContain("git push --force origin main");
 		expect(painted.split(DENY.rationale)).toHaveLength(2);
 		// The agent-facing guidance in the tool error is not the card's content.
-		expect(painted).not.toContain("Do not try to reach");
+		expect(painted).not.toContain("You must not attempt");
 
 		const ordinary = bashCall("failed");
 		ordinary.setExecutionStarted(NOW - 2000);
@@ -164,16 +164,16 @@ describe("auto review tool cards", () => {
 		const collapsed = JSON.stringify(ui.tree(tool.id));
 		expect(collapsed).toContain(DENY.rationale);
 		expect(collapsed).not.toContain("risk high");
-		expect(collapsed).not.toContain("Do not try to reach");
+		expect(collapsed).not.toContain("You must not attempt");
 		call.setExpanded(true);
-		expect(JSON.stringify(ui.tree(ui.node("tool").id))).toContain("risk high · authorization none");
+		expect(JSON.stringify(ui.tree(ui.node("tool").id))).toContain("risk high · authorization unknown");
 	});
 
 	test("the expanded blocked card adds how the verdict was reached", () => {
 		const call = liveCall("denied", DENY, DENIED_RESULT);
 		expect(rows(call).join("\n")).not.toContain("risk high");
 		call.setExpanded(true);
-		expect(rows(call).join("\n")).toContain("risk high · authorization none · anthropic/claude-haiku · 1.9s");
+		expect(rows(call).join("\n")).toContain("risk high · authorization unknown · anthropic/claude-haiku · 1.9s");
 	});
 
 	test.each([

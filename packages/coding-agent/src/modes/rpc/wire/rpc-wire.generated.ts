@@ -1225,12 +1225,12 @@ export interface TodoUpdatedEvent {
 export interface AutoReviewVerdict {
 	/** `ask` hands the call to a person, or refuses it when nobody can be asked. */
 	outcome: "allow" | "deny" | "ask";
-	/** How the verdict was reached; `failure` means the reviewer could not judge and the call failed closed. */
-	source: "fast" | "reasoned" | "cache" | "breaker" | "failure";
+	/** How the verdict was reached. With `timeout` and `failure` the reviewer could not judge and the call failed closed; `breaker` is a denial limit. */
+	source: "model" | "cache" | "breaker" | "timeout" | "failure";
 	rationale: string;
 	durationMs: number;
 	risk?: "low" | "medium" | "high" | "critical";
-	authorization?: "none" | "low" | "medium" | "high";
+	authorization?: "unknown" | "low" | "medium" | "high";
 	/** `provider/id` of the model that judged. */
 	model?: string;
 }

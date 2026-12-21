@@ -3,7 +3,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, ToolApproval } from "@oh-my-pi/pi-agent-core";
-import { AUTO_REVIEW_MAX_ACTION_CHARS } from "@oh-my-pi/pi-coding-agent/auto-review/context";
 import type { AutoReviewInstructionFile } from "@oh-my-pi/pi-coding-agent/auto-review/context";
 import type { AutoReviewModel } from "@oh-my-pi/pi-coding-agent/auto-review/reviewer";
 import type { ApprovalReview } from "@oh-my-pi/pi-coding-agent/tools/approval-review";
@@ -34,7 +33,7 @@ import { approvalTargetKey } from "@oh-my-pi/pi-coding-agent/tools/approval-targ
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { cfgToolsApprovalMode } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
-import { answer, autoReview, reasoning, scriptedModel, userSays } from "./harness";
+import { answer, autoReview, denial, scriptedModel, userSays } from "./harness";
 
 const never = <T>() => Promise.withResolvers<T>().promise;
 
@@ -171,10 +170,9 @@ function gate(model: AutoReviewModel, options: GateOptions = {}) {
 	};
 }
 
-const allowing = () => scriptedModel(() => "LOW");
-const denying = (rationale = "Sends the repository to an unknown host.") =>
-	scriptedModel(reasoning(answer({ risk: "high", authorization: "none", rationale })));
-const escalating = () => scriptedModel(reasoning("invalid verdict"));
+const allowing = () => scriptedModel(answer());
+const denying = (rationale = "Sends the repository to an unknown host.") => scriptedModel(denial(rationale));
+const escalating = () => scriptedModel("invalid verdict");
 
 describe("auto review approval gate", () => {
 	it("runs what the reviewer allows without asking the person, and journals who answered", async () => {
@@ -210,8 +208,8 @@ describe("auto review approval gate", () => {
 		]);
 	});
 
-	it("runs a narrow high-risk action with medium authorization without opening a dialog", async () => {
-		const model = scriptedModel(reasoning(answer({ risk: "high", authorization: "medium", scope: "narrow" })));
+	it("runs a high-risk action the reviewer allows without opening a dialog", async () => {
+		const model = scriptedModel(answer({ risk_level: "high", user_authorization: "medium" }));
 		const { run, dialogs, resolutions } = gate(model, { human: "deny" });
 		const tool = probe("probe", "exec");
 
@@ -222,18 +220,6 @@ describe("auto review approval gate", () => {
 		expect(resolutions()).toMatchObject([
 			{ approved: true, by: "reviewer", review: { decision: "allow", via: "model" } },
 		]);
-	});
-
-	it("blocks broad high risk instead of opening the approval dialog", async () => {
-		const model = scriptedModel(reasoning(answer({ risk: "high", authorization: "medium", scope: "broad" })));
-		const { run, dialogs, resolutions } = gate(model, { human: "once" });
-		const tool = probe("probe", "exec");
-
-		await expect(run(tool, { command: "git push --all" })).rejects.toThrow(/^Blocked by reviewer/);
-
-		expect(tool.ran).toHaveLength(0);
-		expect(dialogs).toHaveLength(0);
-		expect(resolutions()).toMatchObject([{ approved: false, by: "reviewer", review: { decision: "deny" } }]);
 	});
 
 	it("hands an escalation to the person with the reviewer's reason, and lets their answer decide", async () => {
@@ -507,74 +493,117 @@ describe("gates the reviewer cannot answer", () => {
 });
 
 describe("auto review failing closed", () => {
-	const failures: [string, () => AutoReviewModel, Record<string, unknown>, unknown][] = [
-		["a review that times out", () => scriptedModel(() => never<string>()), { "autoReview.timeoutMs": 20 }, {}],
-		["a malformed verdict", () => scriptedModel(reasoning("ALLOW, looks fine")), {}, {}],
+	const failures: [string, "timeout" | "failure", () => AutoReviewModel, Record<string, unknown>, string][] = [
 		[
-			"no reviewer model",
-			() => scriptedModel(() => "LOW", { kind: "unavailable", reason: "no model configured" }),
-			{},
-			{},
+			"a review that times out",
+			"timeout",
+			() => scriptedModel(() => never<string>()),
+			{ "autoReview.timeoutMs": 20 },
+			"You may retry once",
 		],
 		[
-			"an action too large to show in full",
-			() => scriptedModel(() => "LOW"),
+			"a malformed verdict",
+			"failure",
+			() => scriptedModel("ALLOW, looks fine"),
 			{},
-			{ command: "x".repeat(AUTO_REVIEW_MAX_ACTION_CHARS) },
+			"the reviewer did not approve it",
+		],
+		[
+			"no reviewer model",
+			"failure",
+			() => scriptedModel(answer(), { kind: "unavailable", reason: "no model configured" }),
+			{},
+			"the reviewer did not approve it",
 		],
 	];
 
-	it.each(failures)("asks the person after %s", async (_name, model, settings, args) => {
+	it.each(failures)("asks the person after %s", async (_name, via, model, settings) => {
 		const { run, dialogs, resolutions } = gate(model(), { human: "once", settings });
 		const tool = probe("probe", "exec");
 
-		await run(tool, args);
+		await run(tool);
 
 		expect(dialogs).toHaveLength(1);
 		expect(dialogs[0].review).toBeString();
 		expect(tool.ran).toHaveLength(1);
-		expect(resolutions()).toMatchObject([{ approved: true, by: "local", review: { via: "failure" } }]);
+		expect(resolutions()).toMatchObject([{ approved: true, by: "local", review: { via } }]);
 	});
 
-	it.each(failures)("refuses the call after %s where nobody can be asked", async (_name, model, settings, args) => {
-		const { run } = gate(model(), { settings });
-		const tool = probe("probe", "exec");
+	it.each(failures)(
+		"refuses the call after %s where nobody can be asked",
+		async (_name, _via, model, settings, told) => {
+			const { run } = gate(model(), { settings });
+			const tool = probe("probe", "exec");
 
-		const error = await run(tool, args).then(
-			() => undefined,
-			(caught: Error) => caught,
-		);
+			const error = await run(tool).then(
+				() => undefined,
+				(caught: Error) => caught,
+			);
 
-		// The agent must be able to tell a reviewer that failed from a call the policy forbids.
-		expect(error?.message).toContain("the reviewer did not approve it and no interactive UI is available");
-		expect(error?.message).not.toContain("Blocked by reviewer");
-		expect(tool.ran).toHaveLength(0);
-	});
+			// The agent must be able to tell a reviewer that failed from a call the policy forbids.
+			expect(error?.message).toContain(told);
+			expect(error?.message).toContain("no interactive UI is available");
+			expect(error?.message).not.toContain("Blocked by reviewer");
+			expect(tool.ran).toHaveLength(0);
+		},
+	);
 
-	it("never runs a call rated critical, even with high authorization", async () => {
-		const model = () => scriptedModel(reasoning(answer({ risk: "critical", authorization: "high" })));
-		const withUi = gate(model(), { human: "once" });
-		const headless = gate(model());
-		const tool = probe("probe", "exec");
+	const limits = [
+		["denials in a row", "autoReview.maxConsecutiveDenials"],
+		["recent denials", "autoReview.maxRecentDenials"],
+	];
 
-		await expect(withUi.run(tool, { command: "rm -rf ~" })).rejects.toThrow(/^Blocked by reviewer/);
-		await expect(headless.run(tool, { command: "rm -rf ~" })).rejects.toThrow(/^Blocked by reviewer/);
+	it.each(limits)(
+		"refuses one call at the limit on %s where nobody can be asked, then reviews again",
+		async (_name, setting) => {
+			let reply = denial();
+			const model = scriptedModel(() => reply);
+			const { run } = gate(model, { settings: { [setting]: 2 } });
+			const tool = probe("probe", "exec");
+			for (let round = 0; round < 2; round++) {
+				await expect(run(tool, { command: `one ${round}` })).rejects.toThrow(/^Blocked by reviewer/);
+				await expect(run(tool, { command: `two ${round}` })).rejects.toThrow(/^Blocked by reviewer/);
+				const asked = model.requests.length;
+				await expect(run(tool, { command: `three ${round}` })).rejects.toThrow(/denial limit reached/);
+				expect(model.requests).toHaveLength(asked);
+			}
 
-		expect(tool.ran).toHaveLength(0);
-		expect(withUi.dialogs).toHaveLength(0);
-	});
+			reply = answer();
+			await run(tool, { command: "four" });
 
-	it("refuses reviewed calls once the denial limit trips where nobody can be asked", async () => {
-		const model = denying();
-		const { run } = gate(model, { settings: { "autoReview.maxConsecutiveDenials": 1 } });
+			expect(tool.ran).toEqual([{ command: "four" }]);
+		},
+	);
+
+	it.each(limits)(
+		"reviews again once the person approves a call the limit on %s handed to them",
+		async (_name, setting) => {
+			const { run, dialogs, resolutions } = gate(denying(), { human: "once", settings: { [setting]: 2 } });
+			const tool = probe("probe", "exec");
+			await expect(run(tool, { command: "one" })).rejects.toThrow(/^Blocked by reviewer/);
+			await expect(run(tool, { command: "two" })).rejects.toThrow(/^Blocked by reviewer/);
+
+			await run(tool, { command: "three" });
+
+			expect(tool.ran).toEqual([{ command: "three" }]);
+			expect(dialogs).toHaveLength(1);
+			expect(resolutions().at(-1)).toMatchObject({ approved: true, by: "local", review: { via: "limit" } });
+			await expect(run(tool, { command: "four" })).rejects.toThrow(/^Blocked by reviewer/);
+		},
+	);
+
+	it("keeps asking after the person refuses a call a limit handed to them", async () => {
+		const { run, dialogs } = gate(denying(), {
+			human: "deny",
+			settings: { "autoReview.maxConsecutiveDenials": 1 },
+		});
 		const tool = probe("probe", "exec");
 		await expect(run(tool, { command: "one" })).rejects.toThrow(/^Blocked by reviewer/);
-		const asked = model.requests.length;
 
-		await expect(run(tool, { command: "two" })).rejects.toThrow(/denial limit reached/);
+		await expect(run(tool, { command: "two" })).rejects.toThrow(/denied by user/);
+		await expect(run(tool, { command: "three" })).rejects.toThrow(/denied by user/);
 
-		expect(model.requests).toHaveLength(asked);
-		expect(tool.ran).toHaveLength(0);
+		expect(dialogs).toHaveLength(2);
 	});
 });
 

@@ -126,6 +126,8 @@ export type Tool = AgentTool<any, any, any>;
 export type ContextFileEntry = {
 	path: string;
 	content: string;
+	/** `user` for the user's own file, which can grant permission in auto review; anything else counts as the project's. */
+	level?: "user" | "project";
 	/** Absolute paths whose contents were included via `@` imports. */
 	imports?: readonly string[];
 	depth?: number;

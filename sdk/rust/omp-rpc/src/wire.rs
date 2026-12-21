@@ -4381,7 +4381,7 @@ pub struct TodoUpdatedEvent {
 pub struct AutoReviewVerdict {
 	/// `ask` hands the call to a person, or refuses it when nobody can be asked.
 	pub outcome: AutoReviewVerdictOutcome,
-	/// How the verdict was reached; `failure` means the reviewer could not judge and the call failed closed.
+	/// How the verdict was reached. With `timeout` and `failure` the reviewer could not judge and the call failed closed; `breaker` is a denial limit.
 	pub source: AutoReviewVerdictSource,
 	pub rationale: String,
 	#[serde(rename = "durationMs")]
@@ -6643,14 +6643,14 @@ impl AutoReviewVerdictOutcome {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AutoReviewVerdictSource {
-	#[serde(rename = "fast")]
-	Fast,
-	#[serde(rename = "reasoned")]
-	Reasoned,
+	#[serde(rename = "model")]
+	Model,
 	#[serde(rename = "cache")]
 	Cache,
 	#[serde(rename = "breaker")]
 	Breaker,
+	#[serde(rename = "timeout")]
+	Timeout,
 	#[serde(rename = "failure")]
 	Failure,
 }
@@ -6659,10 +6659,10 @@ impl AutoReviewVerdictSource {
 	/// Wire value.
 	pub fn as_str(self) -> &'static str {
 		match self {
-			Self::Fast => "fast",
-			Self::Reasoned => "reasoned",
+			Self::Model => "model",
 			Self::Cache => "cache",
 			Self::Breaker => "breaker",
+			Self::Timeout => "timeout",
 			Self::Failure => "failure",
 		}
 	}
@@ -6694,8 +6694,8 @@ impl AutoReviewVerdictRisk {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AutoReviewVerdictAuthorization {
-	#[serde(rename = "none")]
-	None,
+	#[serde(rename = "unknown")]
+	Unknown,
 	#[serde(rename = "low")]
 	Low,
 	#[serde(rename = "medium")]
@@ -6708,7 +6708,7 @@ impl AutoReviewVerdictAuthorization {
 	/// Wire value.
 	pub fn as_str(self) -> &'static str {
 		match self {
-			Self::None => "none",
+			Self::Unknown => "unknown",
 			Self::Low => "low",
 			Self::Medium => "medium",
 			Self::High => "high",

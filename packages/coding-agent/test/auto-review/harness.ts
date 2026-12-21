@@ -1,5 +1,5 @@
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
-import type { AutoReviewAction } from "@oh-my-pi/pi-coding-agent/auto-review/context";
+import type { AutoReviewAction, AutoReviewTranscriptEntry } from "@oh-my-pi/pi-coding-agent/auto-review/context";
 import { AutoReviewController, type AutoReviewHost } from "@oh-my-pi/pi-coding-agent/auto-review/controller";
 import type {
 	AutoReviewAssessment,
@@ -21,7 +21,7 @@ export interface ScriptedModel extends AutoReviewModel {
 
 /** A reviewer model that answers each completion with `reply`; pass an `unavailable` status for no model. */
 export function scriptedModel(
-	reply: Reply,
+	reply: string | Reply,
 	status: AutoReviewModelStatus = { kind: "ok", model: "test/reviewer" },
 ): ScriptedModel {
 	const requests: AutoReviewCompletionRequest[] = [];
@@ -30,26 +30,35 @@ export function scriptedModel(
 		status: () => status,
 		async complete(request, signal) {
 			requests.push(request);
-			return { text: await reply(request, signal), model: "test/reviewer" };
+			return { text: typeof reply === "string" ? reply : await reply(request, signal), model: "test/reviewer" };
 		},
 	};
 }
 
-/** The reasoned stage's assessment of a routine call, with selected fields overridden. */
+/** The reviewer's assessment of a routine call, with selected fields overridden. */
 export function answer(fields: Partial<AutoReviewAssessment> = {}) {
 	return JSON.stringify({
-		risk: "low",
-		authorization: "low",
-		scope: "narrow",
-		block: "none",
+		effect: "Builds the project.",
+		injection: false,
+		risk_level: "low",
+		user_authorization: "low",
 		rationale: "Routine.",
 		...fields,
 	} satisfies AutoReviewAssessment);
 }
 
-/** Sends every call past the fast pass and answers the reasoned stage with `reasoned`. */
-export function reasoning(reasoned: string | (() => string)): Reply {
-	return request => (request.stage === "fast" ? "BLOCK" : typeof reasoned === "string" ? reasoned : reasoned());
+/** The reviewer's assessment of a call it stops. A model that always gives it is asked twice per call. */
+export function denial(rationale = "No."): string {
+	return answer({ risk_level: "high", user_authorization: "unknown", rationale });
+}
+
+/** The conversation a reviewer was shown, one entry for each line between the markers. */
+export function transcript(context: string): AutoReviewTranscriptEntry[] {
+	const lines = context.split("\n");
+	return lines
+		.slice(lines.indexOf(">>> TRANSCRIPT START") + 1, lines.indexOf(">>> TRANSCRIPT END"))
+		.filter(line => line.length > 0)
+		.map(line => JSON.parse(line));
 }
 
 export function userSays(session: SessionManager, text: string): void {

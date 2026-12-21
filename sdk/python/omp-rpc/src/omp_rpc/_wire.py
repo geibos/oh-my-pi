@@ -1446,12 +1446,12 @@ class AutoReviewVerdict:
     """The auto reviewer's verdict on one tool call."""
     outcome: Literal["allow", "deny", "ask"]
     """`ask` hands the call to a person, or refuses it when nobody can be asked."""
-    source: Literal["fast", "reasoned", "cache", "breaker", "failure"]
-    """How the verdict was reached; `failure` means the reviewer could not judge and the call failed closed."""
+    source: Literal["model", "cache", "breaker", "timeout", "failure"]
+    """How the verdict was reached. With `timeout` and `failure` the reviewer could not judge and the call failed closed; `breaker` is a denial limit."""
     rationale: str
     duration_ms: int
     risk: Literal["low", "medium", "high", "critical"] | None = None
-    authorization: Literal["none", "low", "medium", "high"] | None = None
+    authorization: Literal["unknown", "low", "medium", "high"] | None = None
     model: str | None = None
     """`provider/id` of the model that judged."""
 
@@ -3175,11 +3175,11 @@ def parse_auto_review_verdict(value: object, path: str = "AutoReviewVerdict") ->
     payload = expect_object(value, path)
     return AutoReviewVerdict(
         outcome=required(payload, "outcome", cast('Decoder[Literal["allow", "deny", "ask"]]', literal(frozenset({"allow", "deny", "ask"}))), path),
-        source=required(payload, "source", cast('Decoder[Literal["fast", "reasoned", "cache", "breaker", "failure"]]', literal(frozenset({"fast", "reasoned", "cache", "breaker", "failure"}))), path),
+        source=required(payload, "source", cast('Decoder[Literal["model", "cache", "breaker", "timeout", "failure"]]', literal(frozenset({"model", "cache", "breaker", "timeout", "failure"}))), path),
         rationale=required(payload, "rationale", decode_str, path),
         duration_ms=required(payload, "durationMs", decode_int, path),
         risk=optional(payload, "risk", cast('Decoder[Literal["low", "medium", "high", "critical"]]', literal(frozenset({"low", "medium", "high", "critical"}))), path),
-        authorization=optional(payload, "authorization", cast('Decoder[Literal["none", "low", "medium", "high"]]', literal(frozenset({"none", "low", "medium", "high"}))), path),
+        authorization=optional(payload, "authorization", cast('Decoder[Literal["unknown", "low", "medium", "high"]]', literal(frozenset({"unknown", "low", "medium", "high"}))), path),
         model=optional(payload, "model", decode_str, path),
     )
 

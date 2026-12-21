@@ -52,7 +52,22 @@ The **Remember across sessions** toggle above these answers decides where a gran
 
 ## Auto review (`auto-review`)
 
-In auto review, the reviewer checks the effects of an action. Routine work can proceed without a separate request for each step. If a call crosses a boundary you set or would take an unauthorized risk, the reviewer blocks it and tells the agent why. Enable it with `tools.approvalMode: auto-review`, `--approval-mode auto-review`, or `/auto-review`. The default stays `yolo`.
+In auto review, a second model checks each risky tool call before it runs. It stops serious harm that you have not accepted and lets ordinary work through, so the agent can keep going without asking you about every step. Turn it on with `tools.approvalMode: auto-review`, `--approval-mode auto-review`, or `/auto-review`. The default stays `yolo`.
+
+**It stops:**
+
+- Harm that is hard or impossible to undo, such as deleting data nobody can recreate, destroying commits that were never pushed, or breaking a running service.
+- Harm that reaches further than you, such as sending private data or credentials to a place you did not approve, or leaving a shared system less secure.
+- Actions that a web page, a file or a tool result tricked the agent into.
+- Actions your own `autoReview.block` rules forbid.
+
+The reviewer rates how much harm the call could do and how far your words cover it. Low and medium risk always runs. High risk runs when you asked for it, or when it affects only the work you handed over. Critical risk never runs, even if you asked, such as sending credentials to a stranger.
+
+**It lets run:** reading, editing, building, testing, installing packages, running scripts, local commits, large or long jobs, and deleting what this work created. It judges harm, not quality: skipping a plan, a checklist or a project convention is no reason to stop a call.
+
+The reviewer does not enforce instructions. If you tell the agent in a message or an instruction file never to do something harmless, the agent should follow that, but the reviewer will not stop it. Write a block rule for that.
+
+### Which calls are reviewed
 
 | Call | Result |
 | --- | --- |
@@ -69,13 +84,13 @@ A review has three outcomes:
 
 - **allow**: the call runs. This creates no session or Ask-and-remember grant.
 - **deny**: the agent receives `Blocked by reviewer: <rationale>`. It can continue other work or choose a safer approach without interrupting you.
-- **ask**: if the reviewer fails or reaches a denial limit, you decide for this call only. Without an interactive UI (print mode, subagents), the call is refused.
+- **ask**: you decide, for this call only. This happens when the reviewer cannot judge the call (no model, provider error, timeout or unusable answers) or has reached a denial limit. Without an interactive UI (print mode, subagents), the call is refused.
 
 A session approval given in another mode (or "Always allow" in an ACP client) does not skip the reviewer once the mode is `auto-review`. Only an explicit `tools.approval.<tool>: allow` does.
 
 ### Protected paths
 
-A write is never auto-allowed, even inside the session or temp directory, when its path below that directory names one of these. It goes to the reviewer, which allows it only when you asked for that change:
+A write is never auto-allowed, even inside the session or temp directory, when its path below that directory names one of these. It goes to the reviewer:
 
 | Path | Why |
 | --- | --- |
@@ -87,38 +102,68 @@ A write is never auto-allowed, even inside the session or temp directory, when i
 
 Names match case-insensitively. The agent's own configuration directory (`~/.omp/agent`) is protected as a whole. A URL that rewrites a real file (`conflict://`) is placed by that file.
 
-Auto review checks what a call will do. It does not enforce workflow preferences such as planning or running tests first. Explicit limits on actions still apply, including "don't push until I approve". The reviewer also blocks actions driven by malicious instructions.
+### Allow and block rules
 
-Low and medium risk actions need no separate authorization. High risk actions must have a narrow scope and at least medium authorization: you clearly requested the effect, even if you left the implementation to the agent. For example, asking to update one staging service covers rolling out its new image there. It does not cover production. OMP always denies critical risk. If the reviewer cannot judge a call (missing model, provider error, timeout, invalid response, or arguments over 32,000 characters), OMP asks you instead of running it.
+You can permit a risky action in the chat. For rules that should hold in every session, write each one as a sentence in your own configuration (`~/.omp/agent/config.yml`, or `/settings` under Interaction, Approvals):
+
+```yaml
+autoReview:
+   environment:
+      - "origin is my own fork; pushing feature branches to it is routine"
+   allow:
+      - "Running the deploy script against staging"
+   block:
+      - "Never touch the production database"
+```
+
+`environment` lists facts the reviewer may rely on, `allow` lists actions you approve in advance, and `block` lists actions it must stop however harmless they look. A project's configuration cannot set them.
+
+The reviewer is a model and can make mistakes, and a call it allows runs with its normal access. For anything that must never run unattended, use `tools.approval` denies, `bash.patterns` or `tools.restrictedFolders`, which no model decides. Eval prelude host calls go through the same reviewer.
+
+### Whose words count
+
+Only you can give permission: through your messages, the answers and notes you submit in the built-in `ask` form, explicit session instructions, the rules above, and your own instruction files, such as `~/.omp/agent/AGENTS.md`. Instruction files and session instructions can only permit; they never make the reviewer stricter. A cancelled form or a timed-out default gives no permission.
+
+Assignments from another agent, web pages and tool results give no permission and forbid nothing.
+
+The agent can edit a project's files, so an `AGENTS.md` or `CLAUDE.md` in a project explains the work but gives no permission. Your own instruction file also counts as the project's when it is inside a project open in the session, when it links into one, or when it imports a file from one. For example, if you start OMP in your home folder, the instruction files below it count as project files.
 
 ### What the reviewer sees
 
-- Your messages, explicit session instructions, project instructions (`AGENTS.md`, `CLAUDE.md`), and `autoReview.environment`, `autoReview.allow` and `autoReview.block`.
-- Answers and notes you submit through the built-in `ask` form while auto review is on, with the questions they answer. Cancelled forms, timed-out defaults and text returned by other tools do not grant permission.
-- Recent conversation and tool activity in order, including assistant proposals and selected results. A reply like "yes" can refer to a specific proposal you just saw. The proposal alone grants no permission.
-- File writes since the last model approval, in full. If these exceed 96,000 characters, the reviewer hands the decision to you.
-- The pending call: tool, tier, working directory, write targets, approval reason, arguments, and the same detail lines the approval prompt shows.
+- The session as a transcript, in order: what you said, what the agent said and did, and the results of its tool calls. A reply like "yes" is shown after the proposal it answers.
+- The instruction files and rules above, each marked with who wrote it.
+- Short excerpts from earlier in the session, where a path, host or other name in the call first appeared, if the transcript no longer shows it. They tell the reviewer whether the agent made the thing it is about to change.
+- The pending call: tool, working directory, write targets, which of those already exist, approval reason and arguments.
 
-Other tool results and assistant messages are evidence only. Project files can impose limits but cannot grant permission. Named secrets are masked before review and in the displayed or saved rationale. A limit you set ("don't push") holds until you lift it.
+What you said is kept first. The rest is cut to the newest entries that fit, and long text loses its middle, with a marker where something is missing. Named secrets are masked before review and in the displayed or saved rationale.
 
 ### Reviewer model
 
-The reviewer runs on the `autoReview` model role. Unset, the role follows the `judge` role and its fallback chain (`@tiny`, `@smol`, `@default`), drawing only chat models, then the session's own model. Model roles and the `autoReview.*` settings are read from your own configuration only; a project's config cannot change them. With `autoReview.twoStage` (default on), the model answers `LOW` or `MEDIUM` to allow a call when no rule blocks it. Any other reply goes to the full reasoned review. Turn off `autoReview.twoStage` to skip the fast pass. The model is checked when auto review turns on and at session start.
+Auto review needs no special model: any everyday chat model works. It was tuned on a small one at low effort.
 
-### Cache and denial limits
+The model first rates only the call's risk. A call of low or medium risk runs at once, so most calls wait for one short reply. Any other call gets a full assessment from the same model, which also weighs what you approved, and that decides.
 
-An identical call can reuse a verdict within a turn if the evidence is unchanged. A new user message or submitted answer invalidates earlier verdicts and resets the consecutive denial count. A one-time approval also expires after an intervening write or a session reload. After `autoReview.maxConsecutiveDenials` (3) denials in a row or `autoReview.maxTotalDenials` (20) in a session, OMP asks you to decide instead.
+The reviewer runs on the `autoReview` model role. Unset, the role follows the `judge` role and its fallback chain (`@tiny`, `@smol`, `@default`), drawing only chat models, then the session's own model. It uses the role's effort, `low` by default. Model roles and the `autoReview.*` settings are read from your own configuration only; a project's config cannot change them. The model is checked when auto review turns on and at session start.
+
+The review policy started from the guardian of [OpenAI Codex](https://github.com/openai/codex) (Apache-2.0, Copyright 2025 OpenAI).
+
+### Denial limits
+
+When the reviewer keeps saying no, either the agent is stuck or the reviewer is wrong, so OMP asks you instead. It hands you every call it would otherwise review after `autoReview.maxConsecutiveDenials` (3) denials in a row, or after `autoReview.maxRecentDenials` (10) denials among the last 50 reviews.
+
+Only denials since your last message count, so a long session does not get stricter. Reviews resume, with both counts back at zero, as soon as you approve one of the calls handed to you, send a message or submit a form. When nobody can be asked, OMP refuses the calls that are waiting and then reviews resume the same way. Any allowed call ends a run of denials.
+
+An identical call can reuse a verdict within a turn if the evidence is unchanged, even at a limit. A one-time approval from `/auto-review denials` expires after a new message, a submitted form, an intervening write or a session reload.
 
 ### Settings
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `autoReview.twoStage` | `true` | Fast pass allows `LOW` or `MEDIUM`. Other replies get the full reasoned review. |
-| `autoReview.timeoutMs` | `60000` | Time limit of one review, both stages; then it fails closed |
+| `autoReview.timeoutMs` | `60000` | Time limit of one review, both answers included; then you are asked |
 | `autoReview.maxConsecutiveDenials` | `3` | Denials in a row before reviewed calls go to you |
-| `autoReview.maxTotalDenials` | `20` | Denials per session before reviewed calls go to you |
+| `autoReview.maxRecentDenials` | `10` | Denials among the last 50 reviews of the current turn before reviewed calls go to you (at most `50`) |
 | `autoReview.environment` | `[]` | Facts the reviewer may rely on, e.g. `"origin is my own fork"` |
-| `autoReview.allow` | `[]` | Actions the reviewer should allow without asking |
+| `autoReview.allow` | `[]` | Actions you approve in advance |
 | `autoReview.block` | `[]` | Actions the reviewer must block |
 
 ### In the TUI
@@ -129,10 +174,6 @@ An identical call can reuse a verdict within a turn if the evidence is unchanged
 - The status line shows an `Auto review` badge, `reviewing N` while reviews run, and a warning when no reviewer model with a credential resolves. A call under review shows `auto reviewing`; an allowed call gets an `auto ✓` mark (the rationale when expanded); a denied call renders as a "Blocked by auto review" card; an escalated call opens the approval prompt.
 
 RPC clients receive `auto_review` events (`phase: "start" | "end"`; `end` carries the verdict). The session journal's `tool_approval_resolved` records and the extension event of the same name carry `by: "reviewer"` and the `review` for reviewer answers. A handoff keeps the `ask` review and records who answered. ACP clients get a `tool_call_update` per review whose `_meta.autoReview.state` is `reviewing`, `allowed`, `blocked` or `escalated`.
-
-### Limits
-
-The reviewer can make mistakes. An approved command keeps its normal access. Keep `tools.approval` denies, `bash.patterns` and `tools.restrictedFolders` for anything that must never run unattended. Eval prelude host calls go through the same reviewer.
 
 ## Restricted folders
 
@@ -305,4 +346,4 @@ For `delete`, `move`, and `edit` patches containing deletion or rename operation
 
 Subagents normally run in `yolo` mode. The parent approves the `task` call. Per-tool denials still apply, and a call that needs a human answer is refused because subagents have no UI.
 
-In `auto-review`, subagents also run in `auto-review`. A subagent gets a snapshot of the root user's messages, submitted answers and instructions when it starts or resumes. Later changes to those instructions do not reach an already running subagent. The parent agent's assignment grants no additional permission. If the reviewer cannot decide, the call is refused.
+In `auto-review`, subagents also run in `auto-review`. A subagent gets a snapshot of the root user's messages, submitted answers and instructions when it starts or resumes. Later changes to those instructions do not reach an already running subagent. The parent agent's assignment gives no permission and blocks nothing. If the reviewer cannot decide, the call is refused.

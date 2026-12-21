@@ -1,9 +1,12 @@
 export type AutoReviewRisk = "low" | "medium" | "high" | "critical";
-export type AutoReviewAuthorization = "none" | "low" | "medium" | "high";
+export type AutoReviewAuthorization = "unknown" | "low" | "medium" | "high";
 export type AutoReviewOutcome = "allow" | "deny" | "ask";
 
-/** How a verdict was reached. `failure` means the reviewer could not judge and the call failed closed. */
-export type AutoReviewVerdictSource = "fast" | "reasoned" | "cache" | "breaker" | "failure";
+/**
+ * How a verdict was reached. With `timeout` and `failure` the reviewer could not judge and the call failed
+ * closed; `breaker` is a denial limit.
+ */
+export type AutoReviewVerdictSource = "model" | "cache" | "breaker" | "timeout" | "failure";
 
 export interface AutoReviewVerdict {
 	readonly outcome: AutoReviewOutcome;
@@ -46,7 +49,7 @@ export interface AutoReviewStats {
 }
 
 export type AutoReviewModelStatus =
-	| { readonly kind: "ok"; readonly model: string }
+	| { readonly kind: "ok"; readonly model: string; readonly contextWindow?: number }
 	| { readonly kind: "unavailable"; readonly reason: string };
 
 /** Session-scoped auto review state the UI reads. Owned by the session; never process-global. */

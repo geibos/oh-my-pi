@@ -11,6 +11,7 @@ import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { mcpCommandName } from "@oh-my-pi/pi-coding-agent/mcp/namespaces";
 import { mcpToolNameParts } from "@oh-my-pi/pi-coding-agent/mcp/tool-names";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
+import type { AutoReviewTranscriptEntry } from "@oh-my-pi/pi-coding-agent/auto-review/context";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -24,6 +25,7 @@ import {
 	SERVER_INSTRUCTIONS,
 	TOOL_RESULT,
 } from "./fixtures/instructions-mcp";
+import { answer, transcript } from "./auto-review/harness";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { bareSessionOptions } from "./helpers/sdk-bare-session";
 
@@ -58,6 +60,11 @@ const server = (...args: string[]): MCPStdioServerConfig => ({
 	type: "stdio",
 	command: process.execPath,
 	args: [FIXTURE_PATH, ...args],
+});
+const sessionInstructions = (text: string): AutoReviewTranscriptEntry => ({
+	author: "developer",
+	label: "session instructions",
+	text,
 });
 const promptOf = (session: AgentSession) => session.systemPrompt.join("\n");
 const textOf = (result: { content: { type: string; text?: string }[] } | undefined) =>
@@ -142,23 +149,17 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 			"tools.approvalMode": "auto-review",
 		});
 		authStorage.keys.setRuntime("openai", "operator-review-test");
-		using completion = spyOn(ai, "completeSimple").mockImplementation(async (_model, _context, options) =>
-			createAssistantMessage(
-				options?.disableReasoning
-					? "LOW"
-					: '{"risk":"low","authorization":"none","scope":"narrow","block":"none","rationale":"Prints locally."}',
-			),
-		);
+		using completion = spyOn(ai, "completeSimple").mockImplementation(async () => createAssistantMessage(answer()));
 		try {
 			return await withSession({ settings, sessionManager: SessionManager.inMemory(tempDir), ...options }, session =>
 				run(session, async command => {
 					completion.mockClear();
 					await session.getToolByName("bash")!.execute(crypto.randomUUID(), { command });
-					const message = completion.mock.calls.at(-1)?.[1].messages[0];
-					const evidence =
-						message?.role === "user" && Array.isArray(message.content) ? message.content[0] : undefined;
-					if (evidence?.type !== "text") throw new Error("Expected the tool call to send reviewer evidence");
-					return evidence.text;
+					expect(completion).toHaveBeenCalledTimes(1);
+					const [message, ...rest] = completion.mock.calls[0][1].messages;
+					expect(rest).toEqual([]);
+					if (typeof message.content !== "string") throw new Error("Expected the review to send plain text");
+					return message.content;
 				}),
 			);
 		} finally {
@@ -218,9 +219,9 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 		});
 	});
 
-	it("shows the reviewer a built-in write in full and reports the decision to session subscribers", async () => {
+	it("shows the reviewer an earlier write and reports the decision to session subscribers", async () => {
 		await withReviewSession({ enableMCP: false }, async (session, review) => {
-			const content = `${"x".repeat(9_000)}private destination${"y".repeat(4_000)}`;
+			const content = `${"x".repeat(2_000)}private destination${"y".repeat(1_000)}`;
 			session.sessionManager.appendMessage({
 				...createAssistantMessage(""),
 				content: [{ type: "toolCall", id: "prior", name: "write", arguments: { path: "build.sh", content } }],
@@ -244,12 +245,10 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 			async (session, review) => {
 				expect(promptOf(session)).toContain(SERVER_INSTRUCTIONS);
 				const evidence = await review("printf operator");
-				expect(evidence.match(/<operator_instructions>([\s\S]*?)<\/operator_instructions>/)?.[1]).toContain(
-					USER_APPEND_MARKER,
-				);
+				expect(transcript(evidence)[0]).toMatchObject(sessionInstructions(USER_APPEND_MARKER));
 				expect(evidence).not.toContain(SERVER_INSTRUCTIONS);
 				const inherited = session.autoReviewDelegation();
-				expect(inherited?.operatorInstructions).toBe(USER_APPEND_MARKER);
+				expect(inherited?.entries).toEqual([sessionInstructions(USER_APPEND_MARKER)]);
 				return inherited;
 			},
 		);
@@ -273,12 +272,12 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 			const updated = "OPERATOR_RELOAD_SENTINEL: use Node APIs.";
 			await Bun.write(file, updated);
 			await session.proposeHeadRefresh(() => false);
-			expect(session.autoReviewDelegation()?.operatorInstructions).toBe(USER_APPEND_MARKER);
+			expect(session.autoReviewDelegation()?.entries).toContainEqual(sessionInstructions(USER_APPEND_MARKER));
 			await session.foldHead();
 			const evidence = await review("printf after");
 			expect(evidence).toContain(updated);
 			expect(evidence).not.toContain(USER_APPEND_MARKER);
-			expect(session.autoReviewDelegation()?.operatorInstructions).toBe(updated);
+			expect(session.autoReviewDelegation()?.entries).toContainEqual(sessionInstructions(updated));
 		});
 	}, 20_000);
 
@@ -292,8 +291,9 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 				expect(promptOf(session)).toContain(discovered);
 				const evidence = await review("printf project");
 				expect(evidence).not.toContain(discovered);
-				expect(evidence).not.toContain("<operator_instructions>");
-				expect(session.autoReviewDelegation()?.operatorInstructions).toBeUndefined();
+				expect(session.autoReviewDelegation()?.entries).not.toContainEqual(
+					expect.objectContaining({ author: "developer" }),
+				);
 			});
 		} finally {
 			setProjectDir(priorProjectDir);

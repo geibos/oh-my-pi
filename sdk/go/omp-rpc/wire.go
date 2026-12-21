@@ -5116,7 +5116,7 @@ func (v TodoUpdatedEvent) MarshalJSON() ([]byte, error) {
 type AutoReviewVerdict struct {
 	// `ask` hands the call to a person, or refuses it when nobody can be asked.
 	Outcome AutoReviewVerdictOutcome `json:"outcome"`
-	// How the verdict was reached; `failure` means the reviewer could not judge and the call failed closed.
+	// How the verdict was reached. With `timeout` and `failure` the reviewer could not judge and the call failed closed; `breaker` is a denial limit.
 	Source        AutoReviewVerdictSource         `json:"source"`
 	Rationale     string                          `json:"rationale"`
 	DurationMs    int64                           `json:"durationMs"`
@@ -5171,11 +5171,11 @@ func (v *AutoReviewVerdictOutcome) UnmarshalJSON(data []byte) error {
 type AutoReviewVerdictSource string
 
 const (
-	AutoReviewVerdictSourceFast     AutoReviewVerdictSource = "fast"
-	AutoReviewVerdictSourceReasoned AutoReviewVerdictSource = "reasoned"
-	AutoReviewVerdictSourceCache    AutoReviewVerdictSource = "cache"
-	AutoReviewVerdictSourceBreaker  AutoReviewVerdictSource = "breaker"
-	AutoReviewVerdictSourceFailure  AutoReviewVerdictSource = "failure"
+	AutoReviewVerdictSourceModel   AutoReviewVerdictSource = "model"
+	AutoReviewVerdictSourceCache   AutoReviewVerdictSource = "cache"
+	AutoReviewVerdictSourceBreaker AutoReviewVerdictSource = "breaker"
+	AutoReviewVerdictSourceTimeout AutoReviewVerdictSource = "timeout"
+	AutoReviewVerdictSourceFailure AutoReviewVerdictSource = "failure"
 )
 
 func (v *AutoReviewVerdictSource) UnmarshalJSON(data []byte) error {
@@ -5184,7 +5184,7 @@ func (v *AutoReviewVerdictSource) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch value := AutoReviewVerdictSource(s); value {
-	case AutoReviewVerdictSourceFast, AutoReviewVerdictSourceReasoned, AutoReviewVerdictSourceCache, AutoReviewVerdictSourceBreaker, AutoReviewVerdictSourceFailure:
+	case AutoReviewVerdictSourceModel, AutoReviewVerdictSourceCache, AutoReviewVerdictSourceBreaker, AutoReviewVerdictSourceTimeout, AutoReviewVerdictSourceFailure:
 		*v = value
 		return nil
 	}
@@ -5216,10 +5216,10 @@ func (v *AutoReviewVerdictRisk) UnmarshalJSON(data []byte) error {
 type AutoReviewVerdictAuthorization string
 
 const (
-	AutoReviewVerdictAuthorizationNone   AutoReviewVerdictAuthorization = "none"
-	AutoReviewVerdictAuthorizationLow    AutoReviewVerdictAuthorization = "low"
-	AutoReviewVerdictAuthorizationMedium AutoReviewVerdictAuthorization = "medium"
-	AutoReviewVerdictAuthorizationHigh   AutoReviewVerdictAuthorization = "high"
+	AutoReviewVerdictAuthorizationUnknown AutoReviewVerdictAuthorization = "unknown"
+	AutoReviewVerdictAuthorizationLow     AutoReviewVerdictAuthorization = "low"
+	AutoReviewVerdictAuthorizationMedium  AutoReviewVerdictAuthorization = "medium"
+	AutoReviewVerdictAuthorizationHigh    AutoReviewVerdictAuthorization = "high"
 )
 
 func (v *AutoReviewVerdictAuthorization) UnmarshalJSON(data []byte) error {
@@ -5228,7 +5228,7 @@ func (v *AutoReviewVerdictAuthorization) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch value := AutoReviewVerdictAuthorization(s); value {
-	case AutoReviewVerdictAuthorizationNone, AutoReviewVerdictAuthorizationLow, AutoReviewVerdictAuthorizationMedium, AutoReviewVerdictAuthorizationHigh:
+	case AutoReviewVerdictAuthorizationUnknown, AutoReviewVerdictAuthorizationLow, AutoReviewVerdictAuthorizationMedium, AutoReviewVerdictAuthorizationHigh:
 		*v = value
 		return nil
 	}

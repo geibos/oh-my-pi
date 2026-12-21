@@ -15,27 +15,18 @@ function validateRuleList(id: string): (raw: unknown) => void {
 	};
 }
 
-function validatePositiveInteger(id: string): (raw: unknown) => void {
+function validatePositiveInteger(id: string, max = Number.POSITIVE_INFINITY): (raw: unknown) => void {
 	return raw => {
 		if (raw === undefined) return;
 		if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 1) {
 			throw new Error(`${id} must be a positive integer`);
 		}
+		if (raw > max) throw new Error(`${id} must be at most ${max}`);
 	};
 }
 
-export const cfgAutoReviewTwoStage = register({
-	id: "autoReview.twoStage",
-	type: "boolean",
-	default: true,
-	ui: {
-		tab: "interaction",
-		group: "Approvals",
-		label: "Auto Review Fast Pass",
-		description:
-			"The fast pass allows calls rated LOW or MEDIUM when no rule blocks them. Every other reply gets the full reasoned review. Turn this off to use the full review for every reviewed call.",
-	},
-});
+/** How many of the current turn's latest reviews `autoReview.maxRecentDenials` counts denials in. */
+export const AUTO_REVIEW_DENIAL_WINDOW = 50;
 
 export const cfgAutoReviewTimeoutMs = register({
 	id: "autoReview.timeoutMs",
@@ -68,7 +59,7 @@ export const cfgAutoReviewMaxConsecutiveDenials = register({
 		group: "Approvals",
 		label: "Auto Review Consecutive Denial Limit",
 		description:
-			"After this many auto review denials in a row, reviewed calls are handed to you until your next message (or refused when nobody can be asked).",
+			"After this many auto review denials in a row, reviewed calls are handed to you. Reviews resume once you approve one of those calls or send a message, or after one refused call when nobody can be asked.",
 		options: [
 			{ value: "1", label: "1 denial" },
 			{ value: "2", label: "2 denials" },
@@ -79,22 +70,21 @@ export const cfgAutoReviewMaxConsecutiveDenials = register({
 	},
 });
 
-export const cfgAutoReviewMaxTotalDenials = register({
-	id: "autoReview.maxTotalDenials",
+export const cfgAutoReviewMaxRecentDenials = register({
+	id: "autoReview.maxRecentDenials",
 	type: "number",
-	default: 20,
-	validate: validatePositiveInteger("autoReview.maxTotalDenials"),
+	default: 10,
+	validate: validatePositiveInteger("autoReview.maxRecentDenials", AUTO_REVIEW_DENIAL_WINDOW),
 	ui: {
 		tab: "interaction",
 		group: "Approvals",
-		label: "Auto Review Session Denial Limit",
-		description:
-			"After this many auto review denials in one session, reviewed calls are handed to you for the rest of it (or refused when nobody can be asked).",
+		label: "Auto Review Recent Denial Limit",
+		description: `After this many denials among the last ${AUTO_REVIEW_DENIAL_WINDOW} auto reviews since your last message, reviewed calls are handed to you. Reviews resume once you approve one of those calls or send a message, or after one refused call when nobody can be asked.`,
 		options: [
-			{ value: "10", label: "10 denials" },
-			{ value: "20", label: "20 denials", description: "Default" },
-			{ value: "50", label: "50 denials" },
-			{ value: "100", label: "100 denials" },
+			{ value: "5", label: "5 denials" },
+			{ value: "10", label: "10 denials", description: "Default" },
+			{ value: "20", label: "20 denials" },
+			{ value: "30", label: "30 denials" },
 		],
 	},
 });
@@ -126,7 +116,7 @@ export const cfgAutoReviewAllow = register({
 		label: "Auto Review Allow Rules",
 		editor: "json",
 		description:
-			'Actions the auto reviewer should allow without asking. A JSON list of sentences, e.g. ["Running the deploy script against staging"]. Read from your own config only, never a project\'s.',
+			'Actions you approve in advance for the auto reviewer. A JSON list of sentences, e.g. ["Running the deploy script against staging"]. Read from your own config only, never a project\'s.',
 		condition: "autoReviewRulesNotProject",
 	},
 });
@@ -149,10 +139,9 @@ export const cfgAutoReviewBlock = register({
 
 /** The reviewer's configuration as the operator set it; project layers are ignored. */
 export const autoReviewOperator = {
-	twoStage: operatorValue(cfgAutoReviewTwoStage),
 	timeoutMs: operatorValue(cfgAutoReviewTimeoutMs),
 	maxConsecutiveDenials: operatorValue(cfgAutoReviewMaxConsecutiveDenials),
-	maxTotalDenials: operatorValue(cfgAutoReviewMaxTotalDenials),
+	maxRecentDenials: operatorValue(cfgAutoReviewMaxRecentDenials),
 	environment: operatorValue(cfgAutoReviewEnvironment),
 	allow: operatorValue(cfgAutoReviewAllow),
 	block: operatorValue(cfgAutoReviewBlock),

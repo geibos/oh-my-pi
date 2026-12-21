@@ -4,7 +4,6 @@
  */
 import { type AssistantMessage, completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { JUDGMENT_CHAT_MAX_TOKENS } from "@oh-my-pi/pi-ai/judgment/chat";
 import { Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import { type Model, modelKind } from "@oh-my-pi/pi-catalog/types";
@@ -38,8 +37,8 @@ export interface AutoReviewModelDeps {
 	metadataResolver?(provider: string): Record<string, unknown> | undefined;
 }
 
-/** Room for the reasoned stage's thinking and its JSON verdict. */
-const REASONED_MAX_TOKENS = 16_000;
+/** Room for the model's thinking and its JSON verdict. */
+const REVIEW_MAX_TOKENS = 16_000;
 
 /**
  * The reviewer's candidates in attempt order. Roles are read from the operator's layers only: a project
@@ -62,7 +61,7 @@ function reviewerCandidates(deps: AutoReviewModelDeps): RoleChainCandidate[] {
 	return allowedJudgeCandidates(candidates, authority, sessionModel);
 }
 
-function reasonedEffort(candidate: RoleChainCandidate): Effort | undefined {
+function reviewEffort(candidate: RoleChainCandidate): Effort | undefined {
 	const configured = THINKING_EFFORTS.find(effort => effort === candidate.thinkingLevel);
 	return clampThinkingLevelForModel(candidate.model, configured ?? Effort.Low);
 }
@@ -84,10 +83,9 @@ export function createAutoReviewModel(deps: AutoReviewModelDeps): AutoReviewMode
 	): Promise<AutoReviewCompletion> => {
 		const { model } = candidate;
 		const sessionId = deps.sessionId();
-		const fast = request.stage === "fast";
 		// The prompt carries the user's messages and instruction files: bill it, but keep it out of the journal.
 		const journal = journalCompletion(deps.usageLedger(), {
-			purpose: `autoReview:${request.stage}`,
+			purpose: "autoReview",
 			role: "autoReview",
 			usageOnly: true,
 		});
@@ -97,26 +95,17 @@ export function createAutoReviewModel(deps: AutoReviewModelDeps): AutoReviewMode
 					model,
 					{
 						systemPrompt: [request.system],
-						// The context block is the same in both stages, so the second reuses the first's prompt cache.
-						messages: [
-							{
-								role: "user",
-								content: [
-									{ type: "text", text: request.context },
-									{ type: "text", text: request.instruction },
-								],
-								timestamp: Date.now(),
-							},
-						],
+						messages: [{ role: "user", content: request.context, timestamp: Date.now() }],
 					},
 					{
 						apiKey: deps.registry.resolver(model, sessionId),
 						sessionId,
 						metadata: deps.metadataResolver?.(model.provider),
 						signal,
-						...(fast
-							? { maxTokens: JUDGMENT_CHAT_MAX_TOKENS, temperature: 0, disableReasoning: true }
-							: { maxTokens: REASONED_MAX_TOKENS, reasoning: reasonedEffort(candidate) }),
+						maxTokens: REVIEW_MAX_TOKENS,
+						reasoning: reviewEffort(candidate),
+						// Reviews keep no provider state, so a websocket would be opened for each one and never reused.
+						preferWebsockets: false,
 					},
 				),
 			{ signal, provider: model.provider, baseUrl: model.baseUrl, onAttempt: message => journal?.(message) },
@@ -137,7 +126,10 @@ export function createAutoReviewModel(deps: AutoReviewModelDeps): AutoReviewMode
 			const candidates = reviewerCandidates(deps);
 			// A stored credential is enough here; `complete` resolves and refreshes the real key.
 			const usable = candidates.find(candidate => deps.registry.hasConfiguredAuth(candidate.model));
-			if (usable) return { kind: "ok", model: formatModelString(usable.model) };
+			if (usable) {
+				const { contextWindow } = usable.model;
+				return { kind: "ok", model: formatModelString(usable.model), ...(contextWindow && { contextWindow }) };
+			}
 			const reason = candidates[0]
 				? autoReviewNote({ kind: "status-no-credential", model: formatModelString(candidates[0].model) })
 				: autoReviewNote({ kind: "status-no-model" });

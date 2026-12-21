@@ -8660,6 +8660,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#extensionRunner.approvalReviewer = {
 					mode: this.#autoReview.mode,
 					instructionFiles: () => this.#autoReview.instructionFiles(),
+					limitLifted: () => this.#autoReview.limitLifted(),
 					prepare: (request, prompt, signal) =>
 						requestPermissionWithSteering(this.#sessionToolsHost, signal, undefined, reviewSignal =>
 							this.#autoReview.prepare(request, prompt, reviewSignal),

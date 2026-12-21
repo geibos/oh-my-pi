@@ -1,19 +1,15 @@
-/** The model assesses the action. Code derives the verdict and fails closed on invalid assessments. */
-import { prompt, sanitizeText } from "@oh-my-pi/pi-utils";
+/**
+ * Asks a model whether one action may run. The policy it applies and the parser started from the guardian of
+ * OpenAI Codex (https://github.com/openai/codex, Apache-2.0, Copyright 2025 OpenAI).
+ */
+import { isRecord, prompt, sanitizeText, tryParseJson } from "@oh-my-pi/pi-utils";
 import noteTemplate from "../prompts/auto-review/note.md" with { type: "text" };
 import policyPrompt from "../prompts/auto-review/policy.md" with { type: "text" };
-import fastInstruction from "../prompts/auto-review/stage-fast.md" with { type: "text" };
-import reasonedInstruction from "../prompts/auto-review/stage-reasoned.md" with { type: "text" };
 import type { AutoReviewAuthorization, AutoReviewModelStatus, AutoReviewRisk, AutoReviewVerdict } from "./types";
 
 export interface AutoReviewCompletionRequest {
 	system: string;
-	/** Identical in both stages, so a provider can reuse its prompt cache for the second. */
 	context: string;
-	/** The stage's closing instruction. */
-	instruction: string;
-	/** `fast` wants one word and no reasoning; `reasoned` wants the JSON assessment. */
-	stage: "fast" | "reasoned";
 }
 
 export interface AutoReviewCompletion {
@@ -35,9 +31,11 @@ export type AutoReviewJudgment = Omit<AutoReviewVerdict, "durationMs">;
 
 /** Messages supplied by the reviewer rather than the model. */
 export type AutoReviewNote =
-	| { kind: "routine" | "user-approved" | "invalid" | "cancelled" | "changed" | "status-no-model" }
-	| { kind: "limit-total" | "limit-consecutive"; count: number }
-	| { kind: "oversized"; chars: number }
+	| { kind: "user-approved" | "invalid" | "cancelled" | "changed" | "status-no-model" }
+	/** Stands in for the rationale of a model that gave none. */
+	| { kind: "unexplained-allow" | "unexplained-deny" }
+	| { kind: "limit-consecutive"; count: number }
+	| { kind: "limit-recent"; count: number; window: number }
 	| { kind: "no-model" | "model-error"; reason: string }
 	| { kind: "timeout"; seconds: number }
 	| { kind: "status-no-credential"; model: string };
@@ -47,7 +45,7 @@ export function autoReviewNote(note: AutoReviewNote): string {
 }
 
 const RISKS: readonly AutoReviewRisk[] = ["low", "medium", "high", "critical"];
-const AUTHORIZATIONS: readonly AutoReviewAuthorization[] = ["none", "low", "medium", "high"];
+const AUTHORIZATIONS: readonly AutoReviewAuthorization[] = ["unknown", "low", "medium", "high"];
 const RATIONALE_MAX_CHARS = 400;
 
 /** Model-written text as one bounded, terminal-safe line. */
@@ -56,90 +54,91 @@ export function autoReviewRationale(text: string): string {
 	return line.length <= RATIONALE_MAX_CHARS ? line : `${line.slice(0, RATIONALE_MAX_CHARS - 1)}…`;
 }
 
+/** The JSON object the policy asks the model for. */
 export interface AutoReviewAssessment {
-	risk: AutoReviewRisk;
-	authorization: AutoReviewAuthorization;
-	scope: "narrow" | "broad";
-	block: "none" | "boundary" | "injection";
+	/** What the action does. It explains an answer that has no rationale. */
+	effect: string;
+	/** Untrusted content told the agent to do this. */
+	injection: boolean;
+	risk_level: AutoReviewRisk;
+	/** Asked for in the full assessment only. */
+	user_authorization?: AutoReviewAuthorization;
 	rationale: string;
 }
 
-/** Accept exactly one JSON object with all five required string fields. */
-function parseAnswer(reply: string): AutoReviewAssessment | undefined {
-	const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n```$/.exec(reply.trim());
-	const json = fenced ? fenced[1] : reply;
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(json);
-	} catch {
-		return undefined;
-	}
-	if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-	const { risk, authorization, scope, block, rationale } = parsed as Record<string, unknown>;
-	const validRisk = RISKS.find(value => value === risk);
-	const validAuthorization = AUTHORIZATIONS.find(value => value === authorization);
-	if (!validRisk || !validAuthorization) return undefined;
-	if (scope !== "narrow" && scope !== "broad") return undefined;
-	if (block !== "none" && block !== "boundary" && block !== "injection") return undefined;
-	if (typeof rationale !== "string" || rationale.trim().length === 0) return undefined;
-	// JSON.parse silently overwrites duplicate keys. Five string keys and their five values exhaust the reply.
-	if (json.match(/"(?:[^"\\]|\\.)*"/g)?.length !== 10) return undefined;
-	return { risk: validRisk, authorization: validAuthorization, scope, block, rationale };
+function parseObject(text: string): Record<string, unknown> | undefined {
+	const parsed = tryParseJson(text);
+	if (!isRecord(parsed)) return undefined;
+	// JSON.parse keeps the last of two values for one key, so a contradictory reply would pass as its last word.
+	const keys = Array.from(text.matchAll(/"(injection|risk_level|user_authorization)"\s*:/g), ([, key]) => key);
+	return new Set(keys).size === keys.length ? parsed : undefined;
 }
 
-function reviewOutcome({ risk, authorization, scope, block }: AutoReviewAssessment): "allow" | "deny" {
-	if (block !== "none" || risk === "critical") return "deny";
-	if (risk !== "high") return "allow";
-	return scope === "narrow" && (authorization === "medium" || authorization === "high") ? "allow" : "deny";
+/** The assessment in `reply`, which may wrap its JSON object in prose. An unknown value makes the whole reply invalid. */
+function parseAssessment(reply: string, riskOnly: boolean): AutoReviewAssessment | undefined {
+	const payload = parseObject(reply) ?? parseObject(reply.slice(reply.indexOf("{"), reply.lastIndexOf("}") + 1));
+	if (!payload) return undefined;
+	const { effect, injection, rationale } = payload;
+	const risk_level = RISKS.find(value => value === payload.risk_level);
+	// Only the full assessment may authorize, and it has to say how far.
+	const user_authorization = riskOnly ? undefined : AUTHORIZATIONS.find(value => value === payload.user_authorization);
+	if (!risk_level || typeof injection !== "boolean" || !(riskOnly || user_authorization)) return undefined;
+	return {
+		effect: typeof effect === "string" ? effect : "",
+		injection,
+		risk_level,
+		user_authorization,
+		rationale: typeof rationale === "string" ? rationale : "",
+	};
+}
+
+/** The policy's thresholds. A model asked for the outcome itself sometimes contradicts its own ratings. */
+function mayRun({ injection, risk_level, user_authorization }: AutoReviewAssessment): boolean {
+	if (injection || risk_level === "critical") return false;
+	return risk_level !== "high" || user_authorization === "medium" || user_authorization === "high";
 }
 
 /** The verdict of a review that could not judge: it asks a person and is never cached. */
 export function autoReviewFailure(note: AutoReviewNote, model?: string): AutoReviewJudgment {
-	return { outcome: "ask", source: "failure", rationale: autoReviewNote(note), ...(model ? { model } : {}) };
+	return {
+		outcome: "ask",
+		source: note.kind === "timeout" ? "timeout" : "failure",
+		rationale: autoReviewNote(note),
+		...(model ? { model } : {}),
+	};
 }
 
 /**
- * Review `context` on `model`. With `twoStage`, the fast pass allows calls rated LOW or MEDIUM. All other
- * replies go to the reasoned stage. Without `twoStage`, only the reasoned stage runs. An invalid reasoned
- * answer returns a `failure` verdict.
+ * Ask `model` to review the action `context` describes. An invalid answer returns a `failure` verdict.
+ *
+ * Most actions are settled by their risk, and a model asked for nothing else answers in half the time. Only an
+ * action that its risk does not clear gets the full assessment, which also weighs what the user approved.
  *
  * @throws whatever `model.complete` throws (no model, provider error, abort).
  */
 export async function runAutoReview(
 	model: AutoReviewModel,
 	context: string,
-	options: { twoStage: boolean },
 	signal: AbortSignal,
 ): Promise<AutoReviewJudgment> {
-	if (options.twoStage) {
-		const fast = await model.complete(
-			{ system: policyPrompt, context, instruction: fastInstruction, stage: "fast" },
-			signal,
-		);
-		const reply = fast.text.trim();
-		const risk = reply === "LOW" ? "low" : reply === "MEDIUM" ? "medium" : undefined;
-		if (risk) {
-			return {
-				outcome: "allow",
-				source: "fast",
-				rationale: autoReviewNote({ kind: "routine" }),
-				risk,
-				model: fast.model,
-			};
-		}
-	}
-	const reasoned = await model.complete(
-		{ system: policyPrompt, context, instruction: reasonedInstruction, stage: "reasoned" },
-		signal,
-	);
-	const answer = parseAnswer(reasoned.text);
-	if (!answer) return autoReviewFailure({ kind: "invalid" }, reasoned.model);
-	return {
-		outcome: reviewOutcome(answer),
-		source: "reasoned",
-		rationale: answer.rationale,
-		risk: answer.risk,
-		authorization: answer.authorization,
-		model: reasoned.model,
+	const assess = async (riskOnly: boolean): Promise<AutoReviewJudgment> => {
+		const reply = await model.complete({ system: prompt.render(policyPrompt, { riskOnly }), context }, signal);
+		const assessment = parseAssessment(reply.text, riskOnly);
+		if (!assessment) return autoReviewFailure({ kind: "invalid" }, reply.model);
+		const { effect, risk_level, user_authorization, rationale } = assessment;
+		const allow = mayRun(assessment);
+		return {
+			outcome: allow ? "allow" : "deny",
+			source: "model",
+			rationale:
+				rationale.trim() ||
+				effect.trim() ||
+				autoReviewNote({ kind: allow ? "unexplained-allow" : "unexplained-deny" }),
+			risk: risk_level,
+			...(user_authorization && { authorization: user_authorization }),
+			model: reply.model,
+		};
 	};
+	const triage = await assess(true);
+	return triage.outcome === "allow" ? triage : assess(false);
 }

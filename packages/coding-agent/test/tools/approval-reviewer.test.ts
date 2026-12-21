@@ -474,7 +474,9 @@ describe("tool approval gate with a session reviewer", () => {
 		);
 		const tool = probe("exec");
 
-		await expect(run(tool)).rejects.toThrow(/^Blocked by reviewer: Deploys without being asked to\.\n.*ask the user/);
+		await expect(run(tool)).rejects.toThrow(
+			/^Blocked by reviewer: Deploys without being asked to\.\n.*workaround.*request user input/,
+		);
 
 		expect(tool.ran).toHaveLength(0);
 		expect(dialogs).toHaveLength(0);
@@ -494,7 +496,7 @@ describe("tool approval gate with a session reviewer", () => {
 		const { run } = gate(ask);
 		const tool = probe("exec");
 
-		await expect(run(tool)).rejects.toThrow(/\nReviewer: The reviewer timed out\.\n.*Stop and ask the user\.$/);
+		await expect(run(tool)).rejects.toThrow(/\nReviewer: The reviewer timed out\.\n.*say what you need approved\.$/);
 
 		expect(tool.ran).toHaveLength(0);
 	});
@@ -561,7 +563,7 @@ describe("eval prelude host call with a session reviewer", () => {
 
 	it.each([
 		["denies", deny, "Blocked by reviewer"],
-		["hands on", ask, "Stop and ask the user"],
+		["hands on", ask, "say what you need approved"],
 	])("never runs a call the reviewer %s where nobody can be asked", async (_name, review, refusal) => {
 		const { result, invoke } = preludeCall(review);
 

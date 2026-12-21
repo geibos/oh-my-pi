@@ -16,19 +16,21 @@ import {
 	type AutoReviewDelegation,
 	type AutoReviewInstructionFile,
 	type AutoReviewInput,
+	type AutoReviewMark,
 	autoReviewDelegation,
+	autoReviewMark,
 	buildAutoReviewInput,
-	denialStillApplies,
 } from "./context";
 import {
 	type AutoReviewJudgment,
 	type AutoReviewModel,
+	type AutoReviewNote,
 	autoReviewFailure,
 	autoReviewNote,
 	autoReviewRationale,
 	runAutoReview,
 } from "./reviewer";
-import { autoReviewOperator } from "./settings";
+import { AUTO_REVIEW_DENIAL_WINDOW, autoReviewOperator } from "./settings";
 import type {
 	AutoReviewApprovalDetails,
 	AutoReviewDenial,
@@ -78,11 +80,14 @@ interface CachedVerdict {
 	evidence: string;
 }
 
-interface PreparedVerdict {
+interface SettledVerdict {
 	input: AutoReviewInput;
 	verdict: AutoReviewVerdict;
-	status?: AutoReviewModelStatus;
 	allowOnce?: DenialRecord;
+}
+
+interface PreparedVerdict extends SettledVerdict {
+	status: AutoReviewModelStatus;
 }
 
 interface ReviewResult {
@@ -101,7 +106,8 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 	#approved = new Map<string, DenialRecord>();
 	#denials: DenialRecord[] = [];
 	#consecutiveDenials = 0;
-	#totalDenials = 0;
+	/** Whether each of the model's latest verdicts in this user turn was a denial, oldest first. */
+	#recentReviews: boolean[] = [];
 	#pending = 0;
 	#reviews = 0;
 	#allowed = 0;
@@ -158,18 +164,32 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 		const index = this.#denials.findIndex(denial => denial.id === id);
 		if (index < 0) return false;
 		const [denial] = this.#denials.splice(index, 1);
-		if (!denialStillApplies(this.#sources(), denial)) {
+		if (!this.#stands(denial, undefined, denial.toolCallId)) {
 			this.#changed();
 			return false;
 		}
 		this.#approved.set(denial.key, denial);
 		this.#cache.delete(denial.key);
-		// The user stepped in: the streak that tripped the breaker is theirs to forgive.
-		this.#consecutiveDenials = 0;
+		this.#clearDenialCounts();
 		const { summary, toolName, toolCallId } = denial;
 		this.#host.tellAgent(prompt.render(approvedTemplate, { summary }), { summary, toolName, toolCallId });
 		this.#changed();
 		return true;
+	}
+
+	limitLifted(): void {
+		this.#clearDenialCounts();
+	}
+
+	/** Whether the user has said nothing and no file was written since `mark`; no other activity unsettles a review. */
+	#stands(mark: AutoReviewMark, pendingId?: string, deniedId?: string): boolean {
+		const { epoch, lastWrite } = autoReviewMark(this.#sources(), pendingId, deniedId);
+		return epoch === mark.epoch && lastWrite === mark.lastWrite;
+	}
+
+	#clearDenialCounts(): void {
+		this.#consecutiveDenials = 0;
+		this.#recentReviews = [];
 	}
 
 	/**
@@ -185,7 +205,7 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 
 	/** What a subagent spawned from this session inherits as the user's authority. */
 	delegation(): AutoReviewDelegation {
-		return autoReviewDelegation(this.#sources());
+		return autoReviewDelegation(this.#sources(this.#host.model.status()));
 	}
 
 	instructionFiles(): readonly string[] {
@@ -252,42 +272,33 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 	}
 
 	async #judge(action: AutoReviewAction, sessionId: SessionIdentity, signal?: AbortSignal): Promise<PreparedVerdict> {
-		let input = buildAutoReviewInput(this.#sources(), action);
+		const status = this.#host.model.status();
+		const started = performance.now();
+		const timeout = AbortSignal.timeout(autoReviewOperator.timeoutMs.get(this.#host.settings));
 		for (;;) {
+			const input = buildAutoReviewInput(this.#sources(status), action);
 			const settled = this.#settled(input, action);
-			if (settled) return settled;
-			if (input.prompt.kind === "oversized") {
-				const failure = autoReviewFailure({ kind: "oversized", chars: input.prompt.chars });
-				return { input, verdict: { ...failure, durationMs: 0 } };
-			}
-			const started = performance.now();
-			const status = this.#host.model.status();
-			const judgment = await this.#consult(input.prompt.context, status, signal);
+			if (settled) return { ...settled, status };
+			const judgment = await this.#consult(input.context, status, timeout, signal);
 			const verdict: AutoReviewVerdict = {
 				...judgment,
 				rationale: autoReviewRationale(this.#host.redact(judgment.rationale)),
 				durationMs: Math.round(performance.now() - started),
 			};
-			if (
+			const outdated =
 				verdict.outcome === "allow" &&
 				sessionId === this.#host.sessionId() &&
-				this.#host.approvalMode() === this.mode
-			) {
-				const latest = buildAutoReviewInput(this.#sources(), action);
-				if (input.epoch !== latest.epoch || input.evidence !== latest.evidence) {
-					input = latest;
-					continue;
-				}
-			}
-			return { input, verdict, status };
+				this.#host.approvalMode() === this.mode &&
+				!this.#stands(input, action.toolCallId);
+			if (!outdated) return { input, verdict, status };
 		}
 	}
 
-	#settled(input: AutoReviewInput, { masked, toolCallId }: AutoReviewAction): PreparedVerdict | undefined {
+	#settled(input: AutoReviewInput, { masked, toolCallId }: AutoReviewAction): SettledVerdict | undefined {
 		if (this.#sessionId !== this.#host.sessionId()) return;
 		const { key, epoch, evidence } = input;
 		const grant = !masked && this.#approved.get(key);
-		if (grant && denialStillApplies(this.#sources(), grant, toolCallId)) {
+		if (grant && this.#stands(grant, toolCallId, grant.toolCallId)) {
 			return {
 				input,
 				allowOnce: grant,
@@ -303,12 +314,12 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 		const cached: AutoReviewVerdict | undefined =
 			entry?.evidence === evidence ? { ...entry.verdict, source: "cache", durationMs: 0 } : undefined;
 		if (cached?.outcome === "allow") return { input, verdict: cached };
-		const settings = this.#host.settings;
-		if (this.#totalDenials >= autoReviewOperator.maxTotalDenials.get(settings)) {
-			return { input, verdict: this.#limitReached({ kind: "limit-total", count: this.#totalDenials }) };
-		}
-		if (epoch === this.#epoch && this.#consecutiveDenials >= autoReviewOperator.maxConsecutiveDenials.get(settings)) {
-			return { input, verdict: this.#limitReached({ kind: "limit-consecutive", count: this.#consecutiveDenials }) };
+		const limit = epoch === this.#epoch ? this.#limitReached() : undefined;
+		if (limit) {
+			return {
+				input,
+				verdict: { outcome: "ask", source: "breaker", rationale: autoReviewNote(limit), durationMs: 0 },
+			};
 		}
 		return cached && { input, verdict: cached };
 	}
@@ -329,56 +340,72 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 		this.#followSession();
 		if (!prepared) return this.#failure();
 		const { input, status, allowOnce } = prepared;
-		const { key, epoch, evidence } = input;
-		const latest = buildAutoReviewInput(this.#sources(), action);
+		const { key, epoch, lastWrite, evidence } = input;
+		const latest = autoReviewMark(this.#sources(), action.toolCallId);
 		const current = epoch === latest.epoch;
-		const unchanged = current && evidence === latest.evidence && key === latest.key;
+		const unchanged = current && lastWrite === latest.lastWrite;
 		if (latest.epoch !== this.#epoch) {
 			this.#epoch = latest.epoch;
 			this.#cache.clear();
 			this.#approved.clear();
-			this.#consecutiveDenials = 0;
+			this.#clearDenialCounts();
 		}
-		if (status) this.#modelStatus = status;
+		this.#modelStatus = status;
 		let { verdict } = prepared;
 		const changed =
 			verdict.outcome === "allow" && (!unchanged || (allowOnce && this.#approved.get(key) !== allowOnce));
 		if (allowOnce && !changed) this.#approved.delete(key);
 		if (changed) {
 			verdict = { ...autoReviewFailure({ kind: "changed" }), durationMs: verdict.durationMs };
-		} else if (unchanged && !action.masked && (verdict.source === "fast" || verdict.source === "reasoned")) {
+		} else if (unchanged && !action.masked && verdict.source === "model") {
 			this.#cache.set(key, { verdict, evidence });
 		}
 		this.#record(action, input, verdict, current);
 		const { outcome: decision, rationale: reason, source } = verdict;
 		if (decision === "ask") {
-			const via = changed ? "changed" : source === "breaker" ? "limit" : "failure";
+			const via = changed
+				? "changed"
+				: source === "breaker"
+					? "limit"
+					: source === "timeout"
+						? "timeout"
+						: "failure";
 			return { verdict, report: { decision, via, reason } };
 		}
 		if (decision === "allow" && allowOnce) return { verdict, report: { decision, via: "allow-once", reason } };
 		return { verdict, report: { decision, via: source === "cache" ? "cache" : "model", reason } };
 	}
 
-	#limitReached(note: { kind: "limit-total" | "limit-consecutive"; count: number }): AutoReviewVerdict {
-		return { outcome: "ask", source: "breaker", rationale: autoReviewNote(note), durationMs: 0 };
+	#limitReached(): AutoReviewNote | undefined {
+		const { settings } = this.#host;
+		if (this.#consecutiveDenials >= autoReviewOperator.maxConsecutiveDenials.get(settings)) {
+			return { kind: "limit-consecutive", count: this.#consecutiveDenials };
+		}
+		const count = this.#recentReviews.filter(denied => denied).length;
+		if (count >= autoReviewOperator.maxRecentDenials.get(settings)) {
+			return { kind: "limit-recent", count, window: AUTO_REVIEW_DENIAL_WINDOW };
+		}
+		return undefined;
 	}
 
 	/** Ask the model, turning every way it can fail to answer into a `failure` verdict. */
-	async #consult(context: string, status: AutoReviewModelStatus, signal?: AbortSignal): Promise<AutoReviewJudgment> {
+	async #consult(
+		context: string,
+		status: AutoReviewModelStatus,
+		timeout: AbortSignal,
+		signal?: AbortSignal,
+	): Promise<AutoReviewJudgment> {
 		const { model, settings } = this.#host;
 		if (status.kind === "unavailable") return autoReviewFailure({ kind: "no-model", reason: status.reason });
-		const timeoutMs = autoReviewOperator.timeoutMs.get(settings);
-		const timeout = AbortSignal.timeout(timeoutMs);
 		const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
 		try {
 			// Raced against the deadline too, so a model that ignores its signal cannot hold the call.
-			return await untilAborted(deadline, () =>
-				runAutoReview(model, context, { twoStage: autoReviewOperator.twoStage.get(settings) }, deadline),
-			);
+			return await untilAborted(deadline, () => runAutoReview(model, context, deadline));
 		} catch (error) {
 			if (signal?.aborted) throw error;
 			if (timeout.aborted) {
-				return autoReviewFailure({ kind: "timeout", seconds: Math.round(timeoutMs / 1000) }, status.model);
+				const seconds = Math.round(autoReviewOperator.timeoutMs.get(settings) / 1000);
+				return autoReviewFailure({ kind: "timeout", seconds }, status.model);
 			}
 			const reason = error instanceof Error ? error.message : String(error);
 			logger.warn("auto review failed", { error: reason });
@@ -389,11 +416,15 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 	/** Count `verdict`; one reached in a user turn that has since ended (`current` false) moves no denial counter. */
 	#record(action: AutoReviewAction, input: AutoReviewInput, verdict: AutoReviewVerdict, current: boolean): void {
 		this.#reviews++;
-		if (verdict.source === "fast" || verdict.source === "reasoned" || verdict.durationMs > 0) {
+		if (verdict.source === "model" || verdict.durationMs > 0) {
 			this.#timed++;
 			this.#latencyMs += verdict.durationMs;
 		}
-		if (verdict.source === "failure") this.#failures++;
+		if (verdict.source === "model" && current) {
+			this.#recentReviews.push(verdict.outcome === "deny");
+			if (this.#recentReviews.length > AUTO_REVIEW_DENIAL_WINDOW) this.#recentReviews.shift();
+		}
+		if (verdict.source === "failure" || verdict.source === "timeout") this.#failures++;
 		if (verdict.outcome === "allow") {
 			this.#allowed++;
 			this.#consecutiveDenials = 0;
@@ -401,10 +432,7 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 			this.#escalated++;
 		} else {
 			this.#denied++;
-			if (current) {
-				this.#consecutiveDenials++;
-				this.#totalDenials++;
-			}
+			if (current) this.#consecutiveDenials++;
 			// Two masked calls can hide different secrets, so neither can identify a one-shot retry.
 			if (action.masked) return;
 			const { key, summary, epoch, lastWrite } = input;
@@ -425,7 +453,8 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 		}
 	}
 
-	#sources(): AutoReviewContextSources {
+	/** `reviewer` is the model the prompt is for; a reader that builds no prompt leaves it out. */
+	#sources(reviewer?: AutoReviewModelStatus): AutoReviewContextSources {
 		const host = this.#host;
 		return {
 			entries: host.entries(),
@@ -435,6 +464,7 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 			settings: host.settings,
 			subagent: host.subagent(),
 			delegation: host.delegation(),
+			reviewerWindow: reviewer?.kind === "ok" ? reviewer.contextWindow : undefined,
 			redact: text => host.redact(text),
 		};
 	}
@@ -448,8 +478,7 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 		this.#cache.clear();
 		this.#approved.clear();
 		this.#denials = [];
-		this.#consecutiveDenials = 0;
-		this.#totalDenials = 0;
+		this.#clearDenialCounts();
 		this.#reviews = this.#allowed = this.#denied = this.#escalated = this.#failures = 0;
 		this.#timed = this.#latencyMs = 0;
 	}

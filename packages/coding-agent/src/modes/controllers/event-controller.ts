@@ -2968,10 +2968,10 @@ export class EventController {
 		if (verdict.source === "breaker") {
 			if (!this.#autoReviewLimitNoticed)
 				this.ctx.showWarning(
-					"Auto review reached its denial limit. It now asks you about each call it would otherwise review.",
+					"Auto review reached its denial limit. It asks you about each call it would otherwise review until you approve one or send a message.",
 				);
 			this.#autoReviewLimitNoticed = true;
-		} else if (verdict.source === "fast" || verdict.source === "reasoned") {
+		} else if (verdict.source === "model") {
 			this.#autoReviewLimitNoticed = false;
 		}
 	}

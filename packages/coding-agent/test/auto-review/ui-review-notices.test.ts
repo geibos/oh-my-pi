@@ -15,13 +15,13 @@ import { feed } from "../helpers/tcodingagen17";
 
 const DENY: AutoReviewVerdict = {
 	outcome: "deny",
-	source: "reasoned",
+	source: "model",
 	rationale: "Not requested.",
 	risk: "high",
-	authorization: "none",
+	authorization: "unknown",
 	durationMs: 900,
 };
-const ALLOW: AutoReviewVerdict = { outcome: "allow", source: "fast", rationale: "Routine action.", durationMs: 300 };
+const ALLOW: AutoReviewVerdict = { outcome: "allow", source: "model", rationale: "Routine action.", durationMs: 300 };
 const CACHED_ALLOW: AutoReviewVerdict = { ...ALLOW, source: "cache", durationMs: 0 };
 const LIMIT: AutoReviewVerdict = {
 	outcome: "ask",

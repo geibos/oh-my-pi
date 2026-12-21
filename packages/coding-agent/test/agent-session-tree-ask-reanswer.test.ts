@@ -125,12 +125,13 @@ describe("AgentSession tree navigation onto an ask toolResult", () => {
 	it.each(["submitted", "timeout", "untrusted"])("replaces the old permission on a %s re-answer", async kind => {
 		const { session, sm } = createTestSession();
 		session.setApprovalMode("auto-review");
+		const permissions = () => session.autoReviewDelegation()?.entries.map(entry => entry.text);
 		sm.appendMessage(userMsg("Choose a deploy target."));
 		sm.appendMessage(toolCallMsg(ASK_CALL));
 		await submitForm(sm, ASK_ID, ORIGINAL_HTML, { data: { deploy_target: "staging" } });
 		sm.appendCustomEntry("tool_execution_end", { toolCallId: ASK_ID });
 		const original = sm.appendMessage(toolResultMsg(ASK_ID, "ask", "staging", answer("staging").details));
-		expect(session.autoReviewDelegation()?.userAnswers).toContain("staging");
+		expect(permissions()).toEqual(["Choose a deploy target.", expect.stringContaining("staging")]);
 
 		const reanswer =
 			kind === "untrusted"
@@ -140,12 +141,12 @@ describe("AgentSession tree navigation onto an ask toolResult", () => {
 						timedOut: kind === "timeout",
 					});
 		await session.navigateTree(original, { allowAskReopen: true, reanswerAskResult: reanswer });
-		const answers = session.autoReviewDelegation()?.userAnswers;
-		expect(answers).not.toContain("staging");
-		if (kind === "submitted") expect(answers).toContain("production");
-		else expect(answers).toBe("");
+		expect(permissions()).toEqual([
+			"Choose a deploy target.",
+			...(kind === "submitted" ? [expect.stringContaining("production")] : []),
+		]);
 		sm.branch(original);
-		expect(session.autoReviewDelegation()?.userAnswers).toContain("staging");
+		expect(permissions()).toEqual(["Choose a deploy target.", expect.stringContaining("staging")]);
 	});
 
 	it.each<[string, SeedOptions]>([

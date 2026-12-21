@@ -9,7 +9,7 @@ import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ApprovalBroker } from "@oh-my-pi/pi-coding-agent/tools/approval";
-import { answer, autoReview, reasoning, scriptedModel } from "./harness";
+import { answer, autoReview, denial, scriptedModel } from "./harness";
 
 const ran: AgentToolResult<unknown> = { content: [{ type: "text", text: "ran" }] };
 
@@ -71,7 +71,7 @@ describe("eval prelude host calls under auto review", () => {
 		const marker = "synthetic-prelude-value";
 		const obfuscator = new SecretObfuscator([], "prelude-test");
 		const token = obfuscator.registerNamedSecret("input", marker);
-		const model = scriptedModel(() => "LOW");
+		const model = scriptedModel(answer());
 		const { result, invoke } = call(model, { name: "read", approval: "read", parameters: marker, obfuscator });
 
 		expect(await result).toEqual(ran);
@@ -82,7 +82,7 @@ describe("eval prelude host calls under auto review", () => {
 	});
 
 	it("runs a call the reviewer allows where nobody can be asked", async () => {
-		const model = scriptedModel(() => "LOW");
+		const model = scriptedModel(answer());
 		const { result, invoke } = call(model);
 
 		expect(await result).toEqual(ran);
@@ -91,10 +91,10 @@ describe("eval prelude host calls under auto review", () => {
 	});
 
 	it.each([
-		["denies", answer({ risk: "high", authorization: "none", rationale: "No." })],
+		["denies", denial()],
 		["escalates after an invalid reply", "invalid verdict"],
 	])("never runs a call the reviewer %s where nobody can be asked", async (_name, reply) => {
-		const { result, invoke } = call(scriptedModel(reasoning(reply)));
+		const { result, invoke } = call(scriptedModel(reply));
 
 		await expect(result).rejects.toThrow();
 		expect(invoke).not.toHaveBeenCalled();

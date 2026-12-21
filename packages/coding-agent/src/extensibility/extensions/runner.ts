@@ -682,6 +682,7 @@ export class ExtensionRunner {
 				return reviewer.mode;
 			},
 			prepare: reviewer.prepare.bind(reviewer),
+			limitLifted: () => reviewer.limitLifted?.(),
 		};
 	}
 	/** Tool approvals open right now, answered by the host's dialog, an extension or the session's reviewer, reported to handlers and the journal. */

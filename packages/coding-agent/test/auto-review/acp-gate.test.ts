@@ -31,7 +31,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { WriteToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/write";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { answer, autoReview, reasoning, scriptedModel } from "./harness";
+import { answer, autoReview, denial, scriptedModel } from "./harness";
 
 let root: TempDir;
 let authStorage: AuthStorage;
@@ -170,8 +170,8 @@ async function acpSession(
 	return { settings, asked, ran, run, runner, context };
 }
 
-const allowing = () => scriptedModel(() => "LOW");
-const denying = () => scriptedModel(reasoning(answer({ risk: "high", authorization: "none", rationale: "No." })));
+const allowing = () => scriptedModel(answer());
+const denying = () => scriptedModel(denial());
 
 describe("auto review behind an ACP client", () => {
 	it("runs what the reviewer allows without asking the client", async () => {
@@ -196,8 +196,8 @@ describe("auto review behind an ACP client", () => {
 
 	it("asks the client about an escalation, for this call only and with the reviewer's reason", async () => {
 		const rationale = "The reviewer did not return a valid verdict.";
-		const approved = await acpSession(scriptedModel(reasoning("invalid verdict")), "allow_once");
-		const refused = await acpSession(scriptedModel(reasoning("invalid verdict")), "reject_once");
+		const approved = await acpSession(scriptedModel("invalid verdict"), "allow_once");
+		const refused = await acpSession(scriptedModel("invalid verdict"), "reject_once");
 
 		await approved.run("git push");
 		await expect(refused.run("git push")).rejects.toThrow();
@@ -280,7 +280,7 @@ describe("auto reviews on the ACP session stream", () => {
 		);
 	const verdict = (fields: Partial<AutoReviewVerdict>): AutoReviewVerdict => ({
 		outcome: "allow",
-		source: "reasoned",
+		source: "model",
 		rationale: "Routine.",
 		durationMs: 12,
 		...fields,
@@ -306,7 +306,7 @@ describe("auto reviews on the ACP session stream", () => {
 		const ended = updates({
 			...review,
 			phase: "end",
-			verdict: verdict({ outcome, source: outcome === "ask" ? "failure" : "reasoned", rationale: "Because." }),
+			verdict: verdict({ outcome, source: outcome === "ask" ? "failure" : "model", rationale: "Because." }),
 		});
 
 		expect(ended).toMatchObject([

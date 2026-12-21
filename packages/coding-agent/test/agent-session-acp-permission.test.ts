@@ -51,7 +51,7 @@ import {
 	type ToolCommandState,
 } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
-import { answer, scriptedModel, submitForm } from "./auto-review/harness";
+import { answer, denial, scriptedModel, submitForm } from "./auto-review/harness";
 import { fixedAdvisorTools } from "./helpers/agent-session-setup";
 
 let tempDir: TempDir;
@@ -1804,9 +1804,7 @@ it.each(["bash", "write"])("expires a remembered %s approval when the same file 
 });
 
 it("starts fresh auto reviews on /new, resume and reload, and accepts a new one-shot answer", async () => {
-	const model = scriptedModel(request =>
-		request.stage === "fast" ? "BLOCK" : answer({ risk: "high", authorization: "none", rationale: "Outside scope." }),
-	);
+	const model = scriptedModel(denial("Outside scope."));
 	const factory = spyOn(autoReviewModel, "createAutoReviewModel").mockReturnValue(model);
 	cleanups.push(() => factory.mockRestore());
 	const config = { "tools.approvalMode": "auto-review" };
@@ -1867,10 +1865,10 @@ it.each([
 	const reviewing = Promise.withResolvers<AbortSignal>();
 	const release = Promise.withResolvers<void>();
 	cleanups.push(release.resolve);
-	const model = scriptedModel(async (request, signal) => {
+	const model = scriptedModel(async (_request, signal) => {
 		reviewing.resolve(signal);
 		await release.promise;
-		return request.stage === "fast" ? "LOW" : answer();
+		return answer();
 	});
 	const factory = spyOn(autoReviewModel, "createAutoReviewModel").mockReturnValue(model);
 	cleanups.push(() => factory.mockRestore());
