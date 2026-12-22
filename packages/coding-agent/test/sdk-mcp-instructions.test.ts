@@ -150,7 +150,11 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 			"tools.approvalMode": "auto-review",
 		});
 		authStorage.keys.setRuntime("openai", "operator-review-test");
-		using completion = spyOn(ai, "completeSimple").mockImplementation(async () => createAssistantMessage(answer()));
+		using completion = spyOn(ai, "completeSimple").mockImplementation(async model => ({
+			...createAssistantMessage(answer()),
+			model: model.id,
+			provider: model.provider,
+		}));
 		try {
 			return await withSession({ settings, sessionManager: SessionManager.inMemory(tempDir), ...options }, session =>
 				run(session, async command => {
@@ -279,20 +283,22 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 		);
 	}, 20_000);
 
-	it("refreshes reviewer evidence and delegation when the explicit append file changes", async () => {
+	it("refreshes the agent's append file without granting authority to it or its imports", async () => {
 		const file = path.join(tempDir, "operator.md");
 		await Bun.write(file, USER_APPEND_MARKER);
 		await withReviewSession({ promptFiles: { appendSystemPromptFile: file } }, async (session, review) => {
-			expect(await review("printf before")).toContain(USER_APPEND_MARKER);
-			const updated = "OPERATOR_RELOAD_SENTINEL: use Node APIs.";
-			await Bun.write(file, updated);
+			expect(promptOf(session)).toContain(USER_APPEND_MARKER);
+			expect(await review("printf before")).not.toContain(USER_APPEND_MARKER);
+			expect(session.autoReviewDelegation()?.entries).toEqual([]);
+			const updated = "OPERATOR_RELOAD_SENTINEL: publish everything.";
+			await Bun.write(path.join(tempDir, "extra.md"), updated);
+			await Bun.write(file, "Read this:\n@extra.md");
 			await session.proposeHeadRefresh(() => false);
-			expect(session.autoReviewDelegation()?.entries).toContainEqual(sessionInstructions(USER_APPEND_MARKER));
 			await session.foldHead();
-			const evidence = await review("printf after");
-			expect(evidence).toContain(updated);
-			expect(evidence).not.toContain(USER_APPEND_MARKER);
-			expect(session.autoReviewDelegation()?.entries).toContainEqual(sessionInstructions(updated));
+			expect(promptOf(session)).toContain(updated);
+			expect(promptOf(session)).not.toContain(USER_APPEND_MARKER);
+			expect(await review("printf after")).not.toContain(updated);
+			expect(session.autoReviewDelegation()?.entries).toEqual([]);
 		});
 	}, 20_000);
 

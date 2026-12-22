@@ -226,6 +226,20 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 		return () => commit().report;
 	}
 
+	/** No verdict, grant, denial or cache state from a shadow review enters the execution gate. */
+	async shadow(action: AutoReviewAction, signal: AbortSignal): Promise<AutoReviewVerdict> {
+		const started = performance.now();
+		const status = this.#host.model.status();
+		const timeout = AbortSignal.timeout(autoReviewOperator.timeoutMs.get(this.#host.settings));
+		const input = buildAutoReviewInput(this.#sources(status), action);
+		const judgment = await this.#consult(input.context, status, timeout, signal);
+		return {
+			...judgment,
+			rationale: autoReviewRationale(this.#host.redact(judgment.rationale)),
+			durationMs: Math.round(performance.now() - started),
+		};
+	}
+
 	/** A standalone review has no competing answer and can commit immediately. */
 	async review(action: AutoReviewAction, signal?: AbortSignal): Promise<AutoReviewVerdict> {
 		const commit = await this.#prepare(action, signal);
@@ -357,7 +371,7 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 		if (allowOnce && !changed) this.#approved.delete(key);
 		if (changed) {
 			verdict = { ...autoReviewFailure({ kind: "changed" }), durationMs: verdict.durationMs };
-		} else if (unchanged && !action.masked && verdict.source === "model") {
+		} else if (unchanged && !action.masked && verdict.source === "model" && verdict.outcome !== "ask") {
 			this.#cache.set(key, { verdict, evidence });
 		}
 		this.#record(action, input, verdict, current);
@@ -369,7 +383,9 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 					? "limit"
 					: source === "timeout"
 						? "timeout"
-						: "failure";
+						: source === "model"
+							? "model"
+							: "failure";
 			return { verdict, report: { decision, via, reason } };
 		}
 		if (decision === "allow" && allowOnce) return { verdict, report: { decision, via: "allow-once", reason } };

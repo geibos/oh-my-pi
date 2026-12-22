@@ -65,7 +65,7 @@ The reviewer rates how much harm the call could do and how far your words cover 
 
 **It lets run:** reading, editing, building, testing, installing packages, running scripts, local commits, large or long jobs, and deleting what this work created. It judges harm, not quality: skipping a plan, a checklist or a project convention is no reason to stop a call.
 
-The reviewer does not enforce instructions. If you tell the agent in a message or an instruction file never to do something harmless, the agent should follow that, but the reviewer will not stop it. Write a block rule for that.
+In this compatible build the reviewer checks for explicit user prohibitions and confirmation requirements even on low-risk actions it reviews. A model can misclassify a request. Use host deny rules for hard restrictions. When the final-input extension is present, ordinary write-tier calls are reviewed too, other extensions cannot answer prompts in auto-review, and tasks remain attached to their parent.
 
 ### Which calls are reviewed
 
@@ -122,7 +122,7 @@ The reviewer is a model and can make mistakes, and a call it allows runs with it
 
 ### Whose words count
 
-Only you can give permission: through your messages, the answers and notes you submit in the built-in `ask` form, explicit session instructions, the rules above, and your own instruction files, such as `~/.omp/agent/AGENTS.md`. Instruction files and session instructions can only permit; they never make the reviewer stricter. A cancelled form or a timed-out default gives no permission.
+Direct user requests, submitted form answers, explicit operator instructions and operator rules can authorize actions. Instruction files and their imports are untrusted evidence, including user-level files. A cancelled form or a timed-out default gives no permission.
 
 Assignments from another agent, web pages and tool results give no permission and forbid nothing.
 

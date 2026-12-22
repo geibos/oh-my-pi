@@ -1019,6 +1019,7 @@ export interface ExtensionLiveSession {
 }
 
 export interface ExtensionContext {
+	currentApprovalMode?(): ApprovalMode | undefined;
 	/** UI methods for user interaction */
 	ui: ExtensionUIContext;
 	/** Current run mode. Use `"tui"` to guard terminal-only UI such as custom components. */
@@ -1903,6 +1904,23 @@ export interface AgentViewChangedEvent {
 	sessionId: string;
 }
 
+/** Aggregate-safe result for an opt-in non-enforcing comparison. Never carries model text. */
+export interface ToolShadowEvent {
+	type: "tool_shadow";
+	decision: "allow" | "deny" | "ask" | "timeout" | "failure" | "cancelled" | "busy";
+	durationMs: number;
+}
+
+/** Post-rewrite, post-approval veto. Inputs are isolated copies, never a rewrite channel. */
+export interface FinalToolCallEvent extends ToolEventIdentity {
+	type: "tool_call_final";
+	toolName: string;
+	input: Record<string, unknown>;
+	approvalMode: ApprovalMode;
+	humanApproved: boolean;
+	masked: boolean;
+}
+
 interface ToolCallEventBase extends ToolEventIdentity {
 	type: "tool_call";
 }
@@ -2035,6 +2053,8 @@ export type ExtensionEvent =
 	| UserPythonEvent
 	| InputEvent
 	| ToolCallEvent
+	| FinalToolCallEvent
+	| ToolShadowEvent
 	| ToolResultEvent
 	| ToolApprovalRequestedEvent
 	| ToolApprovalResolvedEvent
@@ -2228,6 +2248,7 @@ export type ShortcutConflict =
  * Methods retain their extension binding when destructured or passed as callbacks.
  */
 export interface ExtensionAPI {
+	readonly finalToolCallVersion?: 1;
 	// =========================================================================
 	// Module Access
 	// =========================================================================
@@ -2325,6 +2346,8 @@ export interface ExtensionAPI {
 	on(event: "mode_changed", handler: ExtensionHandler<ModeChangedEvent>): void;
 	on(event: "agent_view_changed", handler: ExtensionHandler<AgentViewChangedEvent>): void;
 	on(event: "tool_call", handler: ExtensionHandler<ToolCallEvent, ToolCallEventResult>): void;
+	on(event: "tool_call_final", handler: ExtensionHandler<FinalToolCallEvent, { block: true; reason: string }>): void;
+	on(event: "tool_shadow", handler: ExtensionHandler<ToolShadowEvent>): void;
 	on(event: "tool_result", handler: ExtensionHandler<ToolResultEvent, ToolResultEventResult>): void;
 	on(event: "user_bash", handler: ExtensionHandler<UserBashEvent, UserBashEventResult>): void;
 	on(event: "user_python", handler: ExtensionHandler<UserPythonEvent, UserPythonEventResult>): void;

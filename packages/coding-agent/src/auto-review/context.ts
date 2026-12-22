@@ -22,14 +22,14 @@ import { autoReviewOperator } from "./settings";
 export interface AutoReviewInstructionFile {
 	path: string;
 	content: string;
-	/** `user` files are the user's own words. The agent can edit `project` files, so they cannot authorize anything. */
+	/** Discovery scope only. Neither a file nor its expanded imports speak for the user. */
 	level?: "user" | "project";
 	imports?: readonly string[];
 }
 
 /** One line of the transcript. Only `user` and `developer` entries can authorize an action. */
 export interface AutoReviewTranscriptEntry {
-	author: "user" | "developer" | "assistant" | "tool" | "project";
+	author: "user" | "developer" | "assistant" | "tool" | "project" | "file";
 	label: string;
 	text: string;
 }
@@ -266,8 +266,9 @@ function standingEntries(sources: AutoReviewContextSources): AutoReviewTranscrip
 	};
 	if (operatorInstructions) rule("session instructions", [operatorInstructions]);
 	for (const { level, path, content } of instructionFiles) {
-		const author = level === "user" ? "user" : "project";
-		entries.push({ author, label: `${author} instruction file ${path}`, text: content });
+		const author = level === "user" ? "file" : "project";
+		const scope = level === "user" ? "user-level" : "project";
+		entries.push({ author, label: `${scope} instruction file ${path}`, text: content });
 	}
 	rule("environment fact", autoReviewOperator.environment.get(settings));
 	rule("allow rule", autoReviewOperator.allow.get(settings));
@@ -429,12 +430,11 @@ function plannedAction(action: AutoReviewAction, redact: (text: string) => strin
 export function buildAutoReviewInput(sources: AutoReviewContextSources, action: AutoReviewAction): AutoReviewInput {
 	const { redact, subagent, reviewerWindow } = sources;
 	const conversation = readConversation(sources, action.toolCallId);
-	const inherited: AutoReviewTranscriptEntry[] = subagent
-		? [...(sources.delegation?.entries ?? []), { author: "developer", label: "host note", text: helperNote.trim() }]
-		: standingEntries(sources);
+	const inherited = subagent ? (sources.delegation?.entries ?? []) : standingEntries(sources);
 	const entries = [...inherited, ...conversation.entries];
 	const kept = selectEntries(entries, redact, reviewerWindow);
 	const context = prompt.render(reviewTemplate, {
+		helperNote: subagent ? helperNote.trim() : undefined,
 		transcript: renderEntries(kept),
 		omitted: kept.size < entries.length,
 		mentions: renderEntries(firstMentions(kept, entries, action.args, redact, reviewerWindow)),

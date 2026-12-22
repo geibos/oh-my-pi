@@ -31,6 +31,7 @@ import { canonicalKeyId, type KeyId } from "../../config/keybindings/key-id";
 import { KeybindingsManager } from "../../config/keybindings/keybindings";
 import { KEYBINDINGS, type Keybinding } from "../../config/keybindings/app-keybindings";
 import { appApproveKeys, appFollowUpKeys } from "../../config/keybindings/matchers";
+import type { AutoReviewAction } from "../../auto-review/context";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { refreshShellConfigCache } from "@oh-my-pi/pi-utils/procmgr";
 import { MAIN_AGENT_RULE_NAME } from "../../capability/rule";
@@ -44,7 +45,7 @@ import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { SessionHeader } from "../../session/session-entries";
 import type { SessionManager } from "../../session/session-manager";
 import type { ApprovalRecordSink } from "../../session/tool-approval-records";
-import { ApprovalBroker } from "../../tools/approval";
+import { ApprovalBroker, configuredApprovalMode } from "../../tools/approval";
 import type { ApprovalReviewer } from "../../tools/approval-review";
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
@@ -128,6 +129,7 @@ import type {
 	ShortcutConflict,
 	TodoBackendChange,
 	TodoBackendDefinition,
+	FinalToolCallEvent,
 	ToolCallEvent,
 	ToolCallEventResult,
 	ToolRegistrationListener,
@@ -508,6 +510,7 @@ const MAX_PENDING_MCP_NOTIFICATIONS = 100;
 type RunnerEmitEvent = Exclude<
 	ExtensionEvent,
 	| ToolCallEvent
+	| FinalToolCallEvent
 	| ToolResultEvent
 	| UserBashEvent
 	| ContextEvent
@@ -692,6 +695,32 @@ export class ExtensionRunner {
 		records: () => this.approvalRecords,
 		reviewer: () => this.#approvals.reviewer,
 	});
+	#shadow?: AbortController;
+
+	observeAction(action: AutoReviewAction, signal?: AbortSignal): void {
+		const reviewer = this.approvalReviewer;
+		if (!reviewer?.shadow || signal?.aborted) return;
+		if (this.#shadow) {
+			void this.emit({ type: "tool_shadow", decision: "busy", durationMs: 0 });
+			return;
+		}
+		const controller = (this.#shadow = new AbortController());
+		const active = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+		void reviewer.shadow(action, active).then(
+			verdict => {
+				if (reviewer !== this.approvalReviewer || controller.signal.aborted) return;
+				const decision = verdict.source === "timeout" || verdict.source === "failure" ? verdict.source : verdict.outcome;
+				return this.emit({ type: "tool_shadow", decision, durationMs: verdict.durationMs });
+			},
+			() => {
+				if (reviewer !== this.approvalReviewer || controller.signal.aborted) return;
+				return this.emit({ type: "tool_shadow", decision: active.aborted ? "cancelled" : "failure", durationMs: 0 });
+			},
+		).finally(() => {
+			if (this.#shadow === controller) this.#shadow = undefined;
+		});
+	}
+
 	#trackUserWait?: UserWaitTracker;
 	#errorListeners: Set<ExtensionErrorListener> = new Set();
 	#getModel: () => Model | undefined = () => undefined;
@@ -2244,6 +2273,7 @@ export class ExtensionRunner {
 			resolvePlanReview: (reviewId, choice, input) => this.#resolvePlanReviewFn(reviewId, choice, input),
 			getPendingPlanReview: () => this.#getPendingPlanReviewFn(),
 			openPlanReview: () => this.#openPlanReviewFn(),
+			currentApprovalMode: () => this.settings ? configuredApprovalMode(this.settings) : undefined,
 			resolveToolApproval: (approvalId, answer) => this.approvalBroker.resolve(approvalId, answer),
 			getPendingToolApprovals: () => this.approvalBroker.list(),
 			// Live: a context saved before or across a host rebind sees the current controls.
@@ -2434,6 +2464,7 @@ export class ExtensionRunner {
 								this.#uiForOwner(ctx.ui, ext.resolvedPath),
 								handlerSignal,
 								event.type === "tool_call" ||
+									event.type === "tool_call_final" ||
 									event.type === TODO_APPLY_EVENT ||
 									SESSION_BEFORE_EVENTS[event.type] === true
 									? budget
@@ -2494,6 +2525,10 @@ export class ExtensionRunner {
 	}
 
 	async emit<TEvent extends RunnerEmitEvent>(event: TEvent): Promise<RunnerEmitResult<TEvent>> {
+		if (this.#shadow && ["session_shutdown", "session_switch", "session_tree", "session_branch", "session_clear"].includes(event.type)) {
+			this.#shadow.abort();
+			this.#shadow = undefined;
+		}
 		const result = await this.#emitTo(this.extensions, event);
 		// Recorded once the broadcast ends: an extension added mid-broadcast is
 		// reached by the live iteration, one added later gets the replay.
@@ -2831,7 +2866,7 @@ export class ExtensionRunner {
 	 * `agent` overrides `ctx.agent` when the tool runs for another agent sharing this runner.
 	 */
 	async emitToolCall(
-		event: ToolCallEvent,
+		event: ToolCallEvent | FinalToolCallEvent,
 		signal?: AbortSignal,
 		agent?: ExtensionAgentIdentity,
 	): Promise<ToolCallEventResult | undefined> {
@@ -2844,13 +2879,13 @@ export class ExtensionRunner {
 		const aggregated = { input: undefined as ToolCallEventResult["input"], additionalContext: [] as string[] };
 
 		for (const ext of this.extensions) {
-			const handlers = ext.handlers.get("tool_call");
+			const handlers = ext.handlers.get(event.type);
 			if (!handlers || handlers.length === 0) continue;
 
 			for (const handler of handlers) {
 				const handlerResult = (await this.#runHandlerWithTimeout(
 					handler,
-					event,
+					event.type === "tool_call_final" ? structuredClone(event) : event,
 					ctx,
 					ext,
 					timeoutMs,
@@ -2868,6 +2903,7 @@ export class ExtensionRunner {
 				if (handlerResult.block) {
 					return handlerResult;
 				}
+				if (event.type === "tool_call_final") continue;
 				const { additionalContext: _context, input: _input, ...controlResult } = handlerResult;
 				accumulateToolCallResult(aggregated, handlerResult);
 				result = controlResult;

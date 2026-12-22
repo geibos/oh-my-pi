@@ -12,6 +12,12 @@ The native addon has its own notices in @oh-my-pi/pi-natives
 VENDORED SOURCE AND DATA
 ========================
 
+Auto review in the omp-auto compatible build derives from the OpenAI Codex
+guardian (https://github.com/openai/codex), Copyright 2025 OpenAI, under the
+Apache License, Version 2.0, reproduced below. The OMP integration is based
+on MilesCranmerBot's contributions to can1357/oh-my-pi (#23647, #23798).
+This fork modifies authorization provenance, vetoes, review and delegation.
+
 -------------------------------------------------------------------------------
 HTML export viewer dependencies hosted at stencil.so/assets/omp
 

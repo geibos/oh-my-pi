@@ -35,7 +35,7 @@ import taskFollowUpTemplate from "../prompts/tools/task-follow-up.md" with { typ
 import taskSpawnFeedbackTemplate from "../prompts/tools/task-spawn-feedback.md" with { type: "text" };
 import taskSpecializationAdvisoryTemplate from "../prompts/tools/task-specialization-advisory.md" with { type: "text" };
 import { AgentRegistry, agentTranscriptStorage, isResumable } from "../registry/agent-registry";
-import { truncateForPrompt } from "../tools/approval";
+import { configuredApprovalMode, truncateForPrompt } from "../tools/approval";
 import { hasWaitTool } from "../tools/wait";
 import { IrcBus } from "../irc/bus";
 import { isSessionIrcEnabled } from "../irc/messaging";
@@ -1102,6 +1102,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		index: number,
 		signal: AbortSignal,
 	): Promise<SpawnRun | undefined> {
+		if (configuredApprovalMode(this.session.settings) === "auto-review") return undefined;
 		if (spawn.tools?.length && this.session.getPlanModeState?.()?.enabled === true) return undefined;
 		let blocking: boolean;
 		try {
@@ -1251,7 +1252,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			);
 		}
 		const policies = preflights.map(preflight => preflight.policy!);
-		const itemBlocking = policies.map(policy => policy.effectiveAgent.blocking === true);
+		// Reviewed children must remain attached to the authority and cancellation of the parent turn.
+		const reviewed = configuredApprovalMode(this.session.settings) === "auto-review";
+		const itemBlocking = policies.map(policy => reviewed || policy.effectiveAgent.blocking === true);
 
 		// Execution mode is per item: an item whose agent type declares
 		// `blocking: true` runs inline on this turn (the parent waits on its

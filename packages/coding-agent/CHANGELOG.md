@@ -4,6 +4,9 @@
 
 ### Added
 
+- Extensions can veto the final tool input after rewrites, even when the host permits it without a dialog.
+- The omp-auto compatible build supports non-enforcing review samples, separates instructions from untrusted files, and keeps reviewed children attached to their parent.
+
 - Added [auto review](../../docs/approval-mode.md#auto-review-auto-review), an approval mode in which a model checks risky tool calls and stops only serious harm you have not accepted. Any everyday chat model can be the reviewer. Use `/permissions` to switch modes for the session and `/auto-review` to inspect reviews or allow a blocked call once ([#23798](https://github.com/can1357/oh-my-pi/pull/23798) by [@MilesCranmerBot](https://github.com/MilesCranmerBot)).
 - Sessions can provide a reviewer for tool prompts raised by the approval mode. Extensions can see which rule raised the prompt and whether the reviewer answered it ([#23647](https://github.com/can1357/oh-my-pi/pull/23647) by [@MilesCranmerBot](https://github.com/MilesCranmerBot)).
 

@@ -5121,7 +5121,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 								: undefined,
 					])
 				: [];
-			const operatorInstructions = files?.appendSystemPromptFile ? fileAppend : options.appendSystemPrompt;
+			// A file chosen by the operator can still be rewritten by the project or expand its imports.
+			// Keep it in the agent prompt, but grant authority only to a literal operator append.
+			const operatorInstructions = files?.appendSystemPromptFile ? undefined : options.appendSystemPrompt;
 			const appendPrompt = composeAppendPrompt(appendParts, fileAppend ?? options.appendSystemPrompt);
 			modelInstructions = await modelInstructionsLoad;
 			// Owned/in-band tool dialects (non-native) require the full functions-

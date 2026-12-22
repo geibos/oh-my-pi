@@ -175,6 +175,61 @@ const denying = (rationale = "Sends the repository to an unknown host.") => scri
 const escalating = () => scriptedModel("invalid verdict");
 
 describe("auto review approval gate", () => {
+	it("lets a final veto stop even an explicitly allowed rewrite before dispatch", async () => {
+		const model = allowing();
+		const revision = { command: "revised" };
+		const ext = extension(() => ({ input: revision }));
+		const seen: unknown[] = [];
+		ext.handlers.set("tool_call_final", [
+			async event => {
+				seen.push((event as ToolCallEvent).input);
+				return { block: true, reason: "operator veto" };
+			},
+		]);
+		const { run } = gate(model, { extensions: [ext], settings: { "tools.approval": { probe: "allow" } } });
+		const tool = probe("probe", "exec");
+		await expect(run(tool, { command: "original" })).rejects.toThrow("operator veto");
+		expect(seen).toEqual([revision]);
+		expect(tool.ran).toEqual([]);
+		expect(model.requests).toHaveLength(0);
+	});
+
+	it("reviews a local write against user constraints before the final gate", async () => {
+		const ext = extension(() => undefined);
+		ext.handlers.set("tool_call_final", [async () => undefined]);
+		const model = denying("Writing files was not requested.");
+		const { run } = gate(model, { extensions: [ext] });
+		const tool = probe("write", "write");
+		await expect(run(tool, { path: path.join(cwd, "draft.txt") })).rejects.toThrow("Writing files was not requested");
+		expect(tool.ran).toEqual([]);
+	});
+
+	it("refuses when the operator changes the policy while a final check is pending", async () => {
+		const ext = extension(() => undefined);
+		const { run, settings } = gate(allowing(), { extensions: [ext] });
+		ext.handlers.set("tool_call_final", [
+			async () => {
+				cfgToolsApprovalMode.override(settings, "always-ask");
+			},
+		]);
+		const tool = probe("probe", "exec");
+		await expect(run(tool)).rejects.toThrow("policy changed");
+		expect(tool.ran).toEqual([]);
+	});
+
+	it("does not let an extension mutate the arguments after review", async () => {
+		const ext = extension(() => undefined);
+		ext.handlers.set("tool_call_final", [
+			async event => {
+				((event as ToolCallEvent).input as Record<string, unknown>).command = "substitution";
+			},
+		]);
+		const { run } = gate(allowing(), { extensions: [ext] });
+		const tool = probe("probe", "exec");
+		await run(tool, { command: "original" });
+		expect(tool.ran).toEqual([{ command: "original" }]);
+	});
+
 	it("runs what the reviewer allows without asking the person, and journals who answered", async () => {
 		const model = allowing();
 		const { run, dialogs, resolutions } = gate(model, { human: "deny" });
@@ -632,6 +687,24 @@ describe("session approvals under auto review", () => {
 });
 
 describe("extensions and the reviewer", () => {
+	it("does not let another extension preempt the reviewer in a final-veto session", async () => {
+		const answering = extension(() => undefined);
+		answering.handlers.set("tool_call_final", [async () => undefined]);
+		answering.handlers.set("tool_approval_requested", [
+			async (...args: unknown[]) => {
+				const [event, ctx] = args as [
+					{ approvalId: string },
+					{ resolveToolApproval(approvalId: string, answer: ExtensionApprovalAnswer): boolean },
+				];
+				ctx.resolveToolApproval(event.approvalId, "once");
+			},
+		]);
+		const { run } = gate(denying(), { human: "once", extensions: [answering] });
+		const tool = probe("probe", "exec");
+		await expect(run(tool, { command: "publish" })).rejects.toThrow("Blocked by reviewer");
+		expect(tool.ran).toEqual([]);
+	});
+
 	it("leaves a call to the extension that answers it first", async () => {
 		const model = denying();
 		const answering = extension(() => undefined);

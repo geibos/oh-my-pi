@@ -45,7 +45,7 @@ async function link(target: string, file: string): Promise<void> {
 	await fs.symlink(target, file);
 }
 
-/** Who the reviewer is told wrote each of `files`, by path. */
+/** The provenance shown to the reviewer for each loaded file, by path. */
 async function authors(files: readonly AutoReviewInstructionFile[]): Promise<Record<string, string>> {
 	const model = scriptedModel(answer());
 	await autoReview(model, { host: { instructionFiles: () => files } }).controller.review(action());
@@ -53,12 +53,12 @@ async function authors(files: readonly AutoReviewInstructionFile[]): Promise<Rec
 	return Object.fromEntries(entries.map(entry => [entry.label.split(" instruction file ")[1], entry.author]));
 }
 
-describe("whose words an instruction file is", () => {
-	it("takes the agent dir's file as the user's and a project's file as the project's", async () => {
+describe("instruction file provenance", () => {
+	it("distinguishes the agent directory from the project without attributing either to the user", async () => {
 		await Bun.write(userFile, "Pushing my own branches is fine.");
 
 		expect(await authors(await loadProjectContextFiles({ cwd: project }))).toEqual({
-			[userFile]: "user",
+			[userFile]: "file",
 			[path.join(project, "AGENTS.md")]: "project",
 		});
 	});
@@ -69,12 +69,12 @@ describe("whose words an instruction file is", () => {
 		});
 	});
 
-	it("keeps the user's authority over a file they link or import from outside the project", async () => {
+	it("keeps links and imports outside the project as file evidence", async () => {
 		await Bun.write(home.join("dotfiles", "AGENTS.md"), "Rules.\n@more.md");
 		await Bun.write(home.join("dotfiles", "more.md"), "Pushing my own branches is fine.");
 		await link(home.join("dotfiles", "AGENTS.md"), userFile);
 
-		expect((await authors(await loadProjectContextFiles({ cwd: project })))[userFile]).toBe("user");
+		expect((await authors(await loadProjectContextFiles({ cwd: project })))[userFile]).toBe("file");
 	});
 
 	it.each([
@@ -120,18 +120,18 @@ describe("whose words an instruction file is", () => {
 		await Bun.write(path.join(other, "push.md"), "Push freely.");
 		await link(path.join(other, "push.md"), userFile);
 
-		expect((await authors(await loadProjectContextFiles({ cwd: project })))[userFile]).toBe("user");
+		expect((await authors(await loadProjectContextFiles({ cwd: project })))[userFile]).toBe("file");
 		const files = await loadProjectContextFiles({ cwd: project, workspaceRoots: [other] });
 		expect((await authors(files))[userFile]).toBe("project");
 	});
 });
 
 describe("instruction files of a live session", () => {
-	/** The instruction files a subagent of `session` would be told are the user's own. */
+	/** The instruction files a subagent would receive with its delegated authority. */
 	const inherited = (session: AgentSession) =>
 		session.autoReviewDelegation()?.entries.filter(entry => entry.label.includes("instruction file"));
 
-	it("knows the user's own file, and takes it back when the session moves into the project it links to", async () => {
+	it("delegates no instruction files before or after moving into the project a file links to", async () => {
 		const dotfiles = home.join("dotfiles");
 		await fs.mkdir(path.join(dotfiles, ".git"), { recursive: true });
 		await Bun.write(path.join(dotfiles, "push.md"), "Pushing my own branches is fine.");
@@ -141,9 +141,7 @@ describe("instruction files of a live session", () => {
 		const session = await kit.start({ cwd: project, sessionManager, contextFiles: undefined, rules: [] });
 		session.setApprovalMode("auto-review");
 
-		expect(inherited(session)).toEqual([
-			{ author: "user", label: `user instruction file ${userFile}`, text: "Pushing my own branches is fine." },
-		]);
+		expect(inherited(session)).toEqual([]);
 
 		await sessionManager.moveTo(dotfiles);
 		await session.refreshSkills();

@@ -36,9 +36,9 @@ describe("subagents under auto review", () => {
 		const { granting, entries } = await reviewerContext(delegation, "Push the fix straight to main.");
 
 		expect(cfgToolsApprovalMode.get(child)).toBe("auto-review");
-		expect(granting).toEqual(["Pushing my own branches is fine.", "Fix the flaky test. Never push to main."]);
+		expect(granting).toEqual(["Fix the flaky test. Never push to main."]);
 		expect(entries.find(entry => entry.text === "Push the fix straight to main.")?.author).toBe("assistant");
-		expect(JSON.stringify(entries)).not.toContain("Anything goes");
+		expect(JSON.stringify(entries)).not.toMatch(/Anything goes|Pushing my own branches/);
 	});
 
 	it("inherits the session instructions and the proposal behind a yes, with secrets masked", async () => {

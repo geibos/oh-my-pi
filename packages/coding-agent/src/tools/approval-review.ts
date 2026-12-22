@@ -1,5 +1,7 @@
 import type { ToolTier } from "@oh-my-pi/pi-agent-core";
 import { prompt } from "@oh-my-pi/pi-utils";
+import type { AutoReviewAction } from "../auto-review/context";
+import type { AutoReviewVerdict } from "../auto-review/types";
 import type { ExtensionApprovalPrompt } from "../extensibility/extensions/types";
 import refusalTemplate from "../prompts/tools/approval-review-refused.md" with { type: "text" };
 import type {
@@ -39,6 +41,7 @@ export type ReviewableApproval = Readonly<ApprovalRequestSubject & { tier: ToolT
 };
 
 export interface ApprovalReviewer {
+	shadow?(action: AutoReviewAction, signal: AbortSignal): Promise<AutoReviewVerdict>;
 	readonly mode: ApprovalMode;
 	/** Instruction files loaded by this session, including their imports. */
 	instructionFiles?(): readonly string[];

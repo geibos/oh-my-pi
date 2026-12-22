@@ -348,6 +348,11 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// re-resolves against the (possibly revised) input so a handler cannot rewrite into a denied or
 		// newly prompt-gated command and have it run unapproved.
 		const approvalSettings = context?.settings ?? this.runner.sessionSettings;
+		const hasFinalGate = this.runner.hasHandlers("tool_call_final");
+		const generation = hasFinalGate ? approvalSettings?.approvalGeneration : undefined;
+		const session = hasFinalGate ? this.runner.sessionId : undefined;
+		const initialCwd = this.runner.cwd;
+		let humanApproved = false;
 		const { approvalMode, userPolicies } = resolveApprovalFromContext(
 			context ?? (approvalSettings ? { settings: approvalSettings } : undefined),
 		);
@@ -456,6 +461,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// makes `Bun.deepEquals` return `false` even when no extension rewrote the input.
 		const privateParams =
 			effectiveParams === params && !emitsLocalToolCall ? originalPrivateParams : prepare(effectiveParams);
+		const snapshot = hasFinalGate ? JSON.stringify(approvalArgs(privateParams, context)) : undefined;
 		const displayedArgs = approvalArgs(effectiveParams, context);
 		const observableArgs =
 			secrets && typeof displayedArgs === "object" && displayedArgs !== null
@@ -480,6 +486,11 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			restrictions,
 			context,
 		);
+		// A local write can still contradict a read-only request or target a file outside the brief.
+		if (hasFinalGate && approvalMode === "auto-review" && resolved.source === "mode" &&
+			resolved.tier === "write" && resolved.policy === "allow") {
+			resolved.policy = "prompt";
+		}
 		context?.toolCommandTierResolved?.(resolved.tier);
 		if (resolved.policy === "deny") {
 			cancelPreflight();
@@ -603,7 +614,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 								approvalMode,
 								safetyChecks,
 							},
-							answerable: extensionAnswerable(resolved, { hasUI, safetyChecks }),
+							answerable: !(hasFinalGate && approvalMode === "auto-review") &&
+								extensionAnswerable(resolved, { hasUI, safetyChecks }),
 							resolved,
 							call: {
 								args: observableArgs,
@@ -692,6 +704,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				cancelPreflight();
 				throw new Error(`Tool call denied by ${by === "extension" ? "extension" : "user"}: ${this.tool.name}`);
 			}
+			humanApproved = by === "local";
 			if (answer === "session" && sessionScope) this.runner.grantSessionApproval(sessionScope.key);
 			if (typeof answer === "object" && approvalGrants) {
 				recordApprovalGrant(this.tool, resolvedArgs, approvalGrants, resolved.tier, answer);
@@ -703,6 +716,50 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				}
 				context.providerSafetyApproved = true;
 			}
+		}
+
+		if (hasFinalGate) {
+			try {
+				const veto = await this.runner.emitToolCall(
+					{
+						type: "tool_call_final",
+						toolName,
+						toolCallId,
+						parentToolCallId: context?.parentToolCallId,
+						input: normalizeToolEventInput(toolName, resolveToolEventInput(this.tool, this.#observableArgs(effectiveParams, context))),
+						approvalMode,
+						humanApproved,
+						masked: privateApproval,
+					},
+					signal,
+					this.#agent,
+				);
+				if (veto?.block) throw new Error(veto.reason || "Final tool check refused execution");
+				if (
+					this.runner.sessionId !== session ||
+					this.runner.cwd !== initialCwd ||
+					generation !== approvalSettings?.approvalGeneration ||
+					snapshot !== JSON.stringify(approvalArgs(privateParams, context))
+				) {
+					throw new Error("Tool input, session or policy changed while waiting for approval");
+				}
+			} catch (error) {
+				cancelPreflight();
+				throw error;
+			}
+		}
+
+		if (
+			approvalMode !== "auto-review" &&
+			process.env.OMP_AUTO_SHADOW_MODEL === "1" &&
+			resolved.tier !== "read" &&
+			this.runner.hasHandlers("tool_shadow")
+		) {
+			this.runner.observeAction({
+				toolCallId, toolName, tier: resolved.tier, cwd: initialCwd,
+				args: structuredClone(observableArgs), masked: privateApproval, details: approvalCheck.reason ?? "",
+				targets: privateApproval ? [] : approvalWrittenTargets(this.tool, resolvedArgs),
+			}, signal);
 		}
 
 		// Execute the actual tool

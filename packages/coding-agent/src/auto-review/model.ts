@@ -38,7 +38,7 @@ export interface AutoReviewModelDeps {
 }
 
 /** Room for the model's thinking and its JSON verdict. */
-const REVIEW_MAX_TOKENS = 16_000;
+const REVIEW_MAX_TOKENS = 2_048;
 
 /**
  * The reviewer's candidates in attempt order. Roles are read from the operator's layers only: a project
@@ -82,6 +82,10 @@ export function createAutoReviewModel(deps: AutoReviewModelDeps): AutoReviewMode
 		signal: AbortSignal,
 	): Promise<AutoReviewCompletion> => {
 		const { model } = candidate;
+		if ([model.compat, model.compatConfig].some(value =>
+			value && "extraBody" in value && value.extraBody && Object.keys(value.extraBody).length > 0)) {
+			throw new Error("Reviewer request overrides are not supported");
+		}
 		const sessionId = deps.sessionId();
 		// The prompt carries the user's messages and instruction files: bill it, but keep it out of the journal.
 		const journal = journalCompletion(deps.usageLedger(), {
@@ -118,6 +122,12 @@ export function createAutoReviewModel(deps: AutoReviewModelDeps): AutoReviewMode
 				provider: model.provider,
 			});
 		}
+		if (
+			response.stopReason !== "stop" ||
+			response.provider !== model.provider ||
+			response.model !== model.id ||
+			response.content.some(part => part.type === "toolCall")
+		) throw new Error("Reviewer response was incomplete or came from an unexpected model");
 		return { text: replyText(response), model: formatModelString(model) };
 	};
 

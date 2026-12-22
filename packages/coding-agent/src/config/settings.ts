@@ -1203,6 +1203,11 @@ export class Settings {
 		releaseGlobalMirrorEffects = bindEffects(instance);
 	}
 
+	/** Monotonic stamp across operator and derived layers, without copying their contents. */
+	get approvalGeneration(): string {
+		return `${this.#parent?.approvalGeneration ?? ""}:${this.#layerGeneration}`;
+	}
+
 	/** Whether this instance is a worker {@link mirror} of a main-thread instance. */
 	get isMirror(): boolean {
 		return this.#mirror !== undefined;
