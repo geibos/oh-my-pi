@@ -8670,6 +8670,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					mode: this.#autoReview.mode,
 					shadow: (action, signal) => this.#autoReview.shadow(action, signal),
 					instructionFiles: () => this.#autoReview.instructionFiles(),
+					reviewLocalReads: () => this.#autoReview.reviewLocalReads(),
 					limitLifted: () => this.#autoReview.limitLifted(),
 					prepare: (request, prompt, signal) =>
 						requestPermissionWithSteering(this.#sessionToolsHost, signal, undefined, reviewSignal =>

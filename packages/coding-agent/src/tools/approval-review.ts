@@ -43,6 +43,8 @@ export type ReviewableApproval = Readonly<ApprovalRequestSubject & { tier: ToolT
 export interface ApprovalReviewer {
 	shadow?(action: AutoReviewAction, signal: AbortSignal): Promise<AutoReviewVerdict>;
 	readonly mode: ApprovalMode;
+	/** Route local file reads through the reviewer when a user checkpoint may apply. */
+	reviewLocalReads?(): boolean;
 	/** Instruction files loaded by this session, including their imports. */
 	instructionFiles?(): readonly string[];
 	/**

@@ -101,7 +101,12 @@ function parseAssessment(reply: string, riskOnly: boolean): AutoReviewAssessment
 		risk_level,
 		user_constraint,
 		user_authorization,
-		rationale: typeof rationale === "string" ? rationale : "",
+		rationale:
+			typeof rationale === "string"
+				? rationale
+				: user_constraint !== "none" && typeof payload.condition === "string"
+					? payload.condition
+					: "",
 	};
 }
 

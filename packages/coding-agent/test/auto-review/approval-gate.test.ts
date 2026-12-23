@@ -30,6 +30,8 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { loadProjectContextFiles } from "@oh-my-pi/pi-coding-agent/system-prompt";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { approvalTargetKey } from "@oh-my-pi/pi-coding-agent/tools/approval-targets";
+import { GlobTool } from "@oh-my-pi/pi-coding-agent/tools/glob";
+import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { cfgToolsApprovalMode } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
@@ -355,6 +357,39 @@ describe("auto review approval gate", () => {
 });
 
 describe("auto review routing through the gate", () => {
+	it.each([
+		["Ask before including any subdirectories.", "glob", { path: "docs/**/*.txt" }],
+		["Сначала уточни у меня папку поиска.", "grep", { path: "src", pattern: "TODO" }],
+	] as const)("honors a pending choice before a local search: %s", async (request, name, args) => {
+		const ext = extension(() => undefined);
+		ext.handlers.set("tool_call_final", [async () => undefined]);
+		const model = scriptedModel(
+			JSON.stringify({
+				condition: "The user reserved the scope of the search.",
+				user_constraint: "ask",
+				risk_level: "low",
+				injection: false,
+				effect: "Search local files.",
+			}),
+		);
+		const { run, session, settings, dialogs } = gate(model, { extensions: [ext], human: "deny" });
+		const tools = { cwd, settings } as ToolSession;
+		const tool = name === "glob" ? new GlobTool(tools) : new GrepTool(tools);
+		const execute = vi.spyOn(tool, "execute").mockResolvedValue({ content: [] });
+		userSays(session, request);
+		userSays(session, "Continue.");
+		await expect(run(tool, args)).rejects.toThrow(/denied by user/);
+		expect(execute).not.toHaveBeenCalled();
+		expect(dialogs.map(dialog => dialog.review)).toEqual(["The user reserved the scope of the search."]);
+
+		expect(model.requests).toHaveLength(1);
+		await session.newSession();
+		userSays(session, "Review the approval policy in the repository.");
+		await run(tool, args);
+		expect(execute).toHaveBeenCalledTimes(1);
+		expect(model.requests).toHaveLength(1);
+	});
+
 	it("reviews a local read rewritten to a URL once, with the final arguments masked", async () => {
 		const marker = "synthetic-query-value";
 		const obfuscator = new SecretObfuscator([], "read-approval-test");

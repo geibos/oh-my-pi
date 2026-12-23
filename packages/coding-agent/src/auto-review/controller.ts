@@ -20,6 +20,7 @@ import {
 	autoReviewDelegation,
 	autoReviewMark,
 	buildAutoReviewInput,
+	readCheckpoint,
 } from "./context";
 import {
 	type AutoReviewJudgment,
@@ -121,6 +122,12 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 	constructor(host: AutoReviewHost) {
 		this.#host = host;
 		this.#sessionId = host.sessionId();
+	}
+
+	reviewLocalReads(): boolean {
+		return this.#host.subagent()
+			? this.#host.delegation()?.readCheckpoint === true
+			: readCheckpoint(this.#host.entries());
 	}
 
 	get pendingReviews(): number {

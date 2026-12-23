@@ -486,10 +486,16 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			restrictions,
 			context,
 		);
-		// A local write can still contradict a read-only request or target a file outside the brief.
-		if (hasFinalGate && approvalMode === "auto-review" && resolved.source === "mode" &&
-			resolved.tier === "write" && resolved.policy === "allow") {
-			resolved.policy = "prompt";
+		// Writes and scoped file reads can contradict the user's instructions even inside the workspace.
+		if (hasFinalGate && approvalMode === "auto-review" && resolved.source === "mode" && resolved.policy === "allow") {
+			if (
+				resolved.tier === "write" ||
+				(resolved.tier === "read" &&
+					this.tool.approvalCacheTargets &&
+					this.runner.approvalReviewer?.reviewLocalReads?.())
+			) {
+				resolved.policy = "prompt";
+			}
 		}
 		context?.toolCommandTierResolved?.(resolved.tier);
 		if (resolved.policy === "deny") {
@@ -614,7 +620,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 								approvalMode,
 								safetyChecks,
 							},
-							answerable: !(hasFinalGate && approvalMode === "auto-review") &&
+							answerable:
+								!(hasFinalGate && approvalMode === "auto-review") &&
 								extensionAnswerable(resolved, { hasUI, safetyChecks }),
 							resolved,
 							call: {
@@ -726,7 +733,10 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						toolName,
 						toolCallId,
 						parentToolCallId: context?.parentToolCallId,
-						input: normalizeToolEventInput(toolName, resolveToolEventInput(this.tool, this.#observableArgs(effectiveParams, context))),
+						input: normalizeToolEventInput(
+							toolName,
+							resolveToolEventInput(this.tool, this.#observableArgs(effectiveParams, context)),
+						),
 						approvalMode,
 						humanApproved,
 						masked: privateApproval,
@@ -755,11 +765,19 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			resolved.tier !== "read" &&
 			this.runner.hasHandlers("tool_shadow")
 		) {
-			this.runner.observeAction({
-				toolCallId, toolName, tier: resolved.tier, cwd: initialCwd,
-				args: structuredClone(observableArgs), masked: privateApproval, details: approvalCheck.reason ?? "",
-				targets: privateApproval ? [] : approvalWrittenTargets(this.tool, resolvedArgs),
-			}, signal);
+			this.runner.observeAction(
+				{
+					toolCallId,
+					toolName,
+					tier: resolved.tier,
+					cwd: initialCwd,
+					args: structuredClone(observableArgs),
+					masked: privateApproval,
+					details: approvalCheck.reason ?? "",
+					targets: privateApproval ? [] : approvalWrittenTargets(this.tool, resolvedArgs),
+				},
+				signal,
+			);
 		}
 
 		// Execute the actual tool

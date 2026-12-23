@@ -22,6 +22,51 @@ async function reviewerContext(delegation: AutoReviewDelegation | undefined, ass
 }
 
 describe("subagents under auto review", () => {
+	it("routes form answers and submitted skill instructions, not form questions or skill bodies", async () => {
+		const root = session();
+		userSays(root.session, "Кто спросил о настройках? Проверь описание.");
+		const inherited = () =>
+			session({
+				subagent: () => true,
+				delegation: () => root.controller.delegation(),
+			}).controller.reviewLocalReads();
+		const html = '<form><label>Ask before searching?<input name="scope"></label></form>';
+		await submitForm(root.session, "a", html, { data: { scope: "Search now." } });
+		root.session.appendCustomMessageEntry(
+			"skill-prompt",
+			"Confirm first.",
+			true,
+			{ prompt: "/skill:check docs" },
+			"user",
+		);
+		expect(root.controller.reviewLocalReads()).toBe(false);
+		expect(inherited()).toBe(false);
+
+		await submitForm(root.session, "b", html, { data: { scope: "Сначала уточни папку." } });
+		expect(root.controller.reviewLocalReads()).toBe(true);
+		expect(inherited()).toBe(true);
+
+		await root.session.newSession();
+		root.session.appendCustomMessageEntry(
+			"skill-prompt",
+			"Search now.",
+			true,
+			{ prompt: "/skill:check ask me first" },
+			"user",
+		);
+		expect(root.controller.reviewLocalReads()).toBe(true);
+		expect(inherited()).toBe(true);
+	});
+
+	it("takes the read checkpoint from the root user rather than the child assignment", () => {
+		const parent = session();
+		userSays(parent.session, "Confirm the search scope first.");
+		const delegation = parent.controller.delegation();
+		const child = session({ subagent: () => true, delegation: () => delegation });
+		userSays(child.session, "Search everywhere now.");
+		expect(child.controller.reviewLocalReads()).toBe(true);
+	});
+
 	it("keeps a subagent that was handed the user's authority in auto review and shows what the user told the root", async () => {
 		const root = session({
 			instructionFiles: () => [

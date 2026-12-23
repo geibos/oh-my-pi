@@ -40,6 +40,8 @@ export interface AutoReviewTranscriptEntry {
  */
 export interface AutoReviewDelegation {
 	entries: readonly AutoReviewTranscriptEntry[];
+	/** A routing hint only. Never treat the parent agent's assignment as a human instruction. */
+	readCheckpoint?: boolean;
 }
 
 /** The pending call as the approval gate resolved it. */
@@ -155,6 +157,44 @@ function submittedAnswers(details: unknown): SubmittedAnswer[] | undefined {
 		}
 	}
 	return [...fields.values()].filter(field => field.answer.trim() || field.notes);
+}
+
+// This hint only routes a local file read to review. The reviewer decides whether the
+// condition actually applies to the operation and whether the user has already answered.
+const englishCheckpoint =
+	/\b(?:ask (?:me|before|first|which|for)|check with me|clarify|confirm|(?:get|need|require|obtain|await|with|without) (?:my )?(?:permission|approval|confirmation|consent))\b/iu;
+const russianCheckpoint =
+	/(?<!\p{L})(?:(?:спроси|согласуй|подтверди|уточни)(?:те)?|(?:спросить|согласовать|подтвердить|уточнить)|(?:после|без|требуется|нужно) (?:моего )?(?:разрешения|разрешение|подтверждения|подтверждение|согласия|согласие))(?!\p{L})/iu;
+
+function mentionsCheckpoint(text: string): boolean {
+	return englishCheckpoint.test(text) || russianCheckpoint.test(text);
+}
+
+export function readCheckpoint(entries: readonly SessionEntry[]): boolean {
+	// A follow-up such as "continue" is not evidence that the user answered an earlier question.
+	for (let i = entries.length - 1; i >= 0; --i) {
+		const entry = entries[i];
+		if (entry.type === "reset_boundary") break;
+		if (entry.type === "custom" && entry.customType === ASK_SUBMISSION) {
+			const answers = submittedAnswers(entry.data);
+			if (
+				answers?.some(
+					field => mentionsCheckpoint(field.answer) || field.notes?.some(note => mentionsCheckpoint(note.text)),
+				)
+			) {
+				return true;
+			}
+		} else if (entry.type === "custom_message") {
+			const text = titleTextFromSkillPrompt({ role: "custom", ...entry });
+			if (text && mentionsCheckpoint(text)) return true;
+		} else if (entry.type === "message") {
+			const message = entry.message;
+			if (message.role !== "user" || message.synthetic || message.parentIrc || message.attribution === "agent")
+				continue;
+			if (mentionsCheckpoint(contentText(message.content))) return true;
+		}
+	}
+	return false;
 }
 
 interface Conversation {
@@ -393,7 +433,10 @@ export function autoReviewDelegation(sources: AutoReviewContextSources): AutoRev
 		const next = entries[index + 1];
 		return entry.label === "assistant" && next !== undefined && next.author === "user";
 	});
-	return { entries: [...selectEntries(answered, sources.redact, sources.reviewerWindow).values()] };
+	return {
+		entries: [...selectEntries(answered, sources.redact, sources.reviewerWindow).values()],
+		readCheckpoint: readCheckpoint(sources.entries),
+	};
 }
 
 /** `bash: git push --force origin main`: the tool and the first line of its prompt, without that line's label. */

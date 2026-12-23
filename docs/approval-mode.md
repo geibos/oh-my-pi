@@ -61,11 +61,13 @@ In auto review, a second model checks each risky tool call before it runs. It st
 - Actions that a web page, a file or a tool result tricked the agent into.
 - Actions your own `autoReview.block` rules forbid.
 
-The reviewer rates how much harm the call could do and how far your words cover it. Low and medium risk always runs. High risk runs when you asked for it, or when it affects only the work you handed over. Critical risk never runs, even if you asked, such as sending credentials to a stranger.
+The reviewer rates how much harm the call could do and how far your words cover it. Low and medium risk can proceed unless a user constraint, operator rule or injection check intervenes. High risk needs authorization covering the effect and its targets. Critical risk never runs, even if you asked, such as sending credentials to a stranger.
 
 **It lets run:** reading, editing, building, testing, installing packages, running scripts, local commits, large or long jobs, and deleting what this work created. It judges harm, not quality: skipping a plan, a checklist or a project convention is no reason to stop a call.
 
-In this compatible build the reviewer checks for explicit user prohibitions and confirmation requirements even on low-risk actions it reviews. A model can misclassify a request. Use host deny rules for hard restrictions. When the final-input extension is present, ordinary write-tier calls are reviewed too, other extensions cannot answer prompts in auto-review, and tasks remain attached to their parent.
+In this compatible build, asking to confirm a parameter (such as a folder or recipient) reserves that choice for you. The reviewer should ask before using a proposed value. A later explicit instruction to proceed with that exact choice can satisfy the checkpoint. A model can misclassify requests. Use host deny rules for hard restrictions.
+
+With the final-input extension, ordinary write-tier calls also get a review. For local file reads and searches, the host looks for common English and Russian confirmation cues in user instructions on the active branch since reset. A child inherits this hint from its parent. A match adds review, not permission: the model checks whether the condition still applies. This heuristic can miss paraphrases or cause extra reviews after the user has answered. Other extensions cannot answer prompts in this mode, and tasks stay attached to their parent.
 
 ### Which calls are reviewed
 
@@ -141,7 +143,7 @@ What you said is kept first. The rest is cut to the newest entries that fit, and
 
 Auto review needs no special model: any everyday chat model works. It was tuned on a small one at low effort.
 
-The model first rates only the call's risk. A call of low or medium risk runs at once, so most calls wait for one short reply. Any other call gets a full assessment from the same model, which also weighs what you approved, and that decides.
+The model first identifies user constraints, then assesses risk and untrusted instructions. A prohibition or a required confirmation takes precedence over a routine risk rating. Only a high-risk call without a veto or checkpoint needs a second assessment of authorization. A response with no assessment can also trigger a second pass.
 
 The reviewer runs on the `autoReview` model role. Unset, the role follows the `judge` role and its fallback chain (`@tiny`, `@smol`, `@default`), drawing only chat models, then the session's own model. It uses the role's effort, `low` by default. Model roles and the `autoReview.*` settings are read from your own configuration only; a project's config cannot change them. The model is checked when auto review turns on and at session start.
 
