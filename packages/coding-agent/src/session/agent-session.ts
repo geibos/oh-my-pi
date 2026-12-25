@@ -526,6 +526,7 @@ import { type ProjectPathMove, remapMovePath } from "./move-control";
 import { ProjectMoveWriter } from "./project-move-writer";
 import { heldShellProcesses } from "../exec/bash-executor";
 import { listLeftoverProcesses } from "../exec/session-processes";
+import { toolCommandNames } from "../exec/tool-command-host";
 import { hasVmContextOwnedBy } from "../eval/js/context-manager";
 import { IrcBridge, type IrcBridgeHost } from "./irc-bridge";
 import {
@@ -3556,6 +3557,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			approvalMode: () => this.approvalMode,
 			entries: () => this.sessionManager.getBranchView(),
 			writes: name => this.getToolByName(name)?.effect === "write",
+			mountedCommands: () => (this.#evalToolSession ? toolCommandNames(this.#evalToolSession) : []),
 			instructionFiles: () => this.#evalToolSession?.contextFiles ?? [],
 			subagent: () => this.#agentKind === "sub",
 			delegation: () => config.autoReviewDelegation,

@@ -107,6 +107,24 @@ describe("the session reviewer at the approval broker", () => {
 		expect(model.requests).toHaveLength(1);
 	});
 
+	it("does not commit a child's allow after the root is replaced before the child sees a prohibition", async () => {
+		const root = autoReview(scriptedModel(answer()));
+		userSays(root.session, "Run the tests.");
+		const inherited = root.controller.delegation();
+		const model = scriptedModel(answer());
+		const { controller, session } = autoReview(model, {
+			host: { subagent: () => true, delegation: () => inherited },
+		});
+		const approval = reviewableApproval(request(session), controller)!;
+		const commit = await controller.prepare(approval, prompt, new AbortController().signal);
+		userSays(root.session, "Do not run the tests.");
+		await root.session.newSession();
+		expect(commit()).toMatchObject({ decision: "ask", via: "changed" });
+		expect(controller.reviewLocalReads()).toBe(true);
+		expect((await controller.review(action())).outcome).toBe("ask");
+		expect(model.requests).toHaveLength(1);
+	});
+
 	it("retires grants and prepared decisions when the same session reloads a different header", async () => {
 		let header = SessionManager.inMemory("/work").getHeader()!;
 		const { controller, session } = autoReview(scriptedModel(denial()), {

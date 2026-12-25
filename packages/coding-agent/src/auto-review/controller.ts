@@ -54,6 +54,7 @@ export interface AutoReviewHost {
 	/** The session's current branch, oldest first. */
 	entries(): readonly SessionEntry[];
 	writes(toolName: string): boolean;
+	mountedCommands?(): readonly string[];
 	instructionFiles(): readonly AutoReviewInstructionFile[];
 	operatorInstructions?(): string | undefined;
 	/** True for a subagent, whose user-role messages come from its parent agent. */
@@ -127,7 +128,7 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 	reviewLocalReads(): boolean {
 		return this.#host.subagent()
 			? this.#host.delegation()?.readCheckpoint === true
-			: readCheckpoint(this.#host.entries());
+			: readCheckpoint(this.#host.entries(), this.#host.operatorInstructions?.());
 	}
 
 	get pendingReviews(): number {
@@ -210,9 +211,53 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 		return status;
 	}
 
-	/** What a subagent spawned from this session inherits as the user's authority. */
+	/** Descendants follow the original root, never a replacement session or a parent's assignment. */
 	delegation(): AutoReviewDelegation {
-		return autoReviewDelegation(this.#sources(this.#host.model.status()));
+		const host = this.#host;
+		if (host.subagent()) return host.delegation() ?? { entries: [] };
+		const sessionId = host.sessionId();
+		const snapshot = () => autoReviewDelegation(this.#sources(host.model.status()));
+		let current = snapshot();
+		let branch: readonly SessionEntry[] | undefined = host.entries();
+		let length = branch.length;
+		let instructions = host.operatorInstructions?.();
+		let revision = host.settings.revision;
+		const latest = (): AutoReviewDelegation => {
+			if (!branch || host.sessionId() !== sessionId) {
+				branch = undefined;
+				return current;
+			}
+			const entries = host.entries();
+			const standing = host.operatorInstructions?.();
+			// The branch view grows in place but is replaced on a branch switch.
+			if (
+				entries !== branch ||
+				entries.length !== length ||
+				standing !== instructions ||
+				revision !== host.settings.revision
+			) {
+				current = snapshot();
+				branch = entries;
+				length = entries.length;
+				instructions = standing;
+				revision = host.settings.revision;
+			}
+			return current;
+		};
+		return {
+			get entries() {
+				return latest().entries;
+			},
+			get epoch() {
+				return latest().epoch;
+			},
+			get detached() {
+				return !branch || host.sessionId() !== sessionId;
+			},
+			get readCheckpoint() {
+				return this.detached || latest().readCheckpoint;
+			},
+		};
 	}
 
 	instructionFiles(): readonly string[] {
@@ -271,7 +316,7 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 		this.#changed();
 		let prepared: PreparedVerdict | undefined;
 		try {
-			prepared = await this.#judge(action, sessionId, signal);
+			if (!this.#host.delegation()?.detached) prepared = await this.#judge(action, sessionId, signal);
 		} catch (error) {
 			signal?.throwIfAborted();
 			logger.warn("auto review failed", { error: String(error) });
@@ -310,6 +355,7 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 				verdict.outcome === "allow" &&
 				sessionId === this.#host.sessionId() &&
 				this.#host.approvalMode() === this.mode &&
+				!this.#host.delegation()?.detached &&
 				!this.#stands(input, action.toolCallId);
 			if (!outdated) return { input, verdict, status };
 		}
@@ -354,7 +400,11 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 	}
 
 	#commit(action: AutoReviewAction, sessionId: SessionIdentity, prepared: PreparedVerdict | undefined): ReviewResult {
-		if (sessionId !== this.#host.sessionId() || this.#host.approvalMode() !== this.mode) {
+		if (
+			sessionId !== this.#host.sessionId() ||
+			this.#host.approvalMode() !== this.mode ||
+			this.#host.delegation()?.detached
+		) {
 			const verdict = { ...autoReviewFailure({ kind: "changed" }), durationMs: 0 };
 			return { verdict, report: { decision: "ask", via: "changed", reason: verdict.rationale } };
 		}
@@ -482,6 +532,7 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 		return {
 			entries: host.entries(),
 			writes: name => host.writes(name),
+			mountedCommands: host.mountedCommands,
 			instructionFiles: host.instructionFiles(),
 			operatorInstructions: host.operatorInstructions?.(),
 			settings: host.settings,

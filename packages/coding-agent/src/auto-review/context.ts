@@ -39,7 +39,10 @@ export interface AutoReviewTranscriptEntry {
  * short reply answered, already masked and cut to the root reviewer's limits.
  */
 export interface AutoReviewDelegation {
-	entries: readonly AutoReviewTranscriptEntry[];
+	readonly entries: readonly AutoReviewTranscriptEntry[];
+	/** Changes even when the user's new message repeats a previous instruction. */
+	readonly epoch?: string;
+	readonly detached?: boolean;
 	/** A routing hint only. Never treat the parent agent's assignment as a human instruction. */
 	readCheckpoint?: boolean;
 }
@@ -65,6 +68,7 @@ export interface AutoReviewContextSources {
 	/** The session's current branch, oldest first. */
 	entries: readonly SessionEntry[];
 	writes(toolName: string): boolean;
+	mountedCommands?(): readonly string[];
 	instructionFiles: readonly AutoReviewInstructionFile[];
 	operatorInstructions?: string;
 	settings: Settings;
@@ -170,7 +174,8 @@ function mentionsCheckpoint(text: string): boolean {
 	return englishCheckpoint.test(text) || russianCheckpoint.test(text);
 }
 
-export function readCheckpoint(entries: readonly SessionEntry[]): boolean {
+export function readCheckpoint(entries: readonly SessionEntry[], instructions?: string): boolean {
+	if (instructions && mentionsCheckpoint(instructions)) return true;
 	// A follow-up such as "continue" is not evidence that the user answered an earlier question.
 	for (let i = entries.length - 1; i >= 0; --i) {
 		const entry = entries[i];
@@ -205,7 +210,7 @@ interface Conversation {
 
 /** The session up to the pending call. Results of calls made beside it count once they are in. */
 function readConversation(
-	{ entries, subagent, writes, operatorInstructions }: AutoReviewContextSources,
+	{ entries, subagent, writes, operatorInstructions, delegation, settings }: AutoReviewContextSources,
 	pendingId?: string,
 	deniedId?: string,
 ): Conversation {
@@ -278,8 +283,16 @@ function readConversation(
 			}
 		}
 	}
-	if (!subagent && operatorInstructions) {
-		epoch = new Bun.CryptoHasher("sha256").update(epoch).update(operatorInstructions).digest("hex");
+	if (subagent) {
+		epoch = delegation?.epoch ?? "";
+	} else {
+		const { allow, block, environment } = autoReviewOperator;
+		const rules = [allow.get(settings), block.get(settings), environment.get(settings)];
+		if (operatorInstructions || rules.some(list => list.length)) {
+			epoch = new Bun.CryptoHasher("sha256")
+				.update(JSON.stringify([epoch, operatorInstructions, rules]))
+				.digest("hex");
+		}
 	}
 	return { entries: conversation, epoch, lastWrite };
 }
@@ -318,6 +331,15 @@ function standingEntries(sources: AutoReviewContextSources): AutoReviewTranscrip
 
 const isTrusted = ({ author }: AutoReviewTranscriptEntry): boolean => author === "user" || author === "developer";
 
+function maskedText(entry: AutoReviewTranscriptEntry, redact: (text: string) => string): string {
+	// Escaping a quote or backslash can hide a named secret from a literal matcher.
+	if (entry.author === "assistant" && entry.label.startsWith("tool ") && entry.text.includes("\\")) {
+		const args: unknown = JSON.parse(entry.text);
+		return sanitizeText(JSON.stringify(deepWalkStrings(args, redact)));
+	}
+	return sanitizeText(redact(entry.text));
+}
+
 /**
  * The entries that fit, by their position: everything trusted, then the newest of the rest. Tool traffic and
  * messages have separate room, so a long log cannot push out what was said.
@@ -342,7 +364,7 @@ function selectEntries(
 		const max = (kind === "tool" ? TOOL_ENTRY_MAX_CHARS : MESSAGE_MAX_CHARS) * scale;
 		// Masking secrets is slow, so an entry that has no room left is not cleaned first.
 		if (Math.min(entry.text.length, max) > room[kind]) continue;
-		const text = clip(sanitizeText(redact(entry.text)), max);
+		const text = clip(maskedText(entry, redact), max);
 		if (text.length > room[kind]) continue;
 		room[kind] -= text.length;
 		// What the user says takes from the room for messages, as in Codex, but is kept regardless of it.
@@ -381,21 +403,86 @@ function nameAndParents(name: string): string[] {
 	return [...names].filter(isIdentifier);
 }
 
-/**
- * Codex's reviewer can look up what an unfamiliar target is. This one has no tools, so it is shown where each
- * name in the action first appeared, however long ago: what made it, or the listing that explains it.
- */
+// Retrieve text, not a shell interpretation. Follow references backwards in time so a
+// later mention of $base cannot explain an earlier dest=$base. Never read process.env.
+function* earlierReferences(
+	text: string,
+	entries: readonly AutoReviewTranscriptEntry[],
+	seen: Set<string>,
+): Generator<[number, string]> {
+	const pending = new Set<string>();
+	let remaining = MAX_NAMES;
+	const collect = (fragment: string) => {
+		for (const match of fragment.matchAll(/\$\{?([A-Za-z_]\w*)/g)) {
+			if (remaining === 0) break;
+			const name = match[1];
+			if (pending.has(name)) continue;
+			seen.add(name);
+			remaining--;
+			if (fragment.lastIndexOf(`${name}=`, match.index) < 0) pending.add(name);
+		}
+	};
+	collect(text);
+	for (let index = entries.length - 1; index >= 0 && pending.size; index--) {
+		const entry = entries[index];
+		if (entry.label !== "tool bash call" || !entry.text.includes("=")) continue;
+		let command: string | undefined;
+		const fragments: string[] = [];
+		for (const name of pending) {
+			const needle = `${name}=`;
+			if (!entry.text.includes(needle)) continue;
+			if (command === undefined) {
+				const args: unknown = JSON.parse(entry.text);
+				if (!isRecord(args) || typeof args.command !== "string") break;
+				command = args.command;
+			}
+			const at = command.lastIndexOf(needle);
+			if (at < 0) continue;
+			pending.delete(name);
+			yield [index, needle];
+			if (remaining) fragments.push(command.slice(at + needle.length, at + 200));
+		}
+		for (const fragment of fragments) collect(fragment);
+	}
+}
+
+/** Restore earlier references and first mentions of targets that fell out of the transcript. */
 function firstMentions(
 	kept: ReadonlyMap<number, AutoReviewTranscriptEntry>,
 	entries: readonly AutoReviewTranscriptEntry[],
-	args: unknown,
+	{ toolName, args }: AutoReviewAction,
 	redact: (text: string) => string,
 	window: number | undefined,
 ): [number, AutoReviewTranscriptEntry][] {
 	const mentions: [number, AutoReviewTranscriptEntry][] = [];
 	const missing = new Set<string>();
 	let room = FIRST_MENTIONS_BUDGET_CHARS * windowScale(window);
+	const show = (index: number, needle: string, last = false): boolean => {
+		const entry = entries[index];
+		const clean = maskedText(entry, redact);
+		const at = last ? clean.lastIndexOf(needle) : clean.indexOf(needle);
+		if (at < 0) return true;
+		const from = Math.max(0, at - MENTION_CHARS / 2);
+		const text = clean.slice(from, from + MENTION_CHARS);
+		room -= text.length;
+		if (room < 0) return false;
+		mentions.push([index, { ...entry, label: sanitizeText(redact(entry.label)), text }]);
+		return true;
+	};
+	const variables = new Set<string>();
+	if (toolName === "bash" && isRecord(args) && typeof args.command === "string" && args.command.includes("$")) {
+		for (const [index, needle] of earlierReferences(args.command, entries, variables)) {
+			const visible = kept.get(index)?.text;
+			if (visible?.includes(needle) && entries[index].text.length <= TOOL_ENTRY_MAX_CHARS * windowScale(window))
+				continue;
+			if (mentions.some(([at, { text }]) => at === index && text.includes(needle))) continue;
+			if (!show(index, needle, true)) return mentions;
+		}
+	}
+	let lookups = variables.size;
 	for (const name of actionNames(args)) {
+		if (variables.has(name)) continue;
+		if (lookups++ >= MAX_NAMES) break;
 		for (const candidate of nameAndParents(name)) {
 			if (missing.has(candidate)) continue;
 			if (mentions.some(([, { text }]) => text.includes(candidate))) break;
@@ -405,13 +492,7 @@ function firstMentions(
 				continue;
 			}
 			if (kept.get(index)?.text.includes(candidate)) break;
-			const entry = entries[index];
-			const clean = sanitizeText(redact(entry.text));
-			const from = Math.max(0, clean.indexOf(candidate) - MENTION_CHARS / 2);
-			const text = clean.slice(from, from + MENTION_CHARS);
-			room -= text.length;
-			if (room < 0) return mentions;
-			mentions.push([index, { ...entry, label: sanitizeText(redact(entry.label)), text }]);
+			if (!show(index, candidate)) return mentions;
 			break;
 		}
 	}
@@ -426,7 +507,8 @@ const renderEntries = (entries: Iterable<readonly [number, AutoReviewTranscriptE
 /** What a subagent spawned from this session inherits; a subagent hands on what it inherited itself. */
 export function autoReviewDelegation(sources: AutoReviewContextSources): AutoReviewDelegation {
 	if (sources.subagent) return sources.delegation ?? { entries: [] };
-	const entries = [...standingEntries(sources), ...readConversation(sources).entries];
+	const conversation = readConversation(sources);
+	const entries = [...standingEntries(sources), ...conversation.entries];
 	// "Yes" authorizes nothing without the text it answers.
 	const answered = entries.filter((entry, index) => {
 		if (isTrusted(entry)) return true;
@@ -435,7 +517,8 @@ export function autoReviewDelegation(sources: AutoReviewContextSources): AutoRev
 	});
 	return {
 		entries: [...selectEntries(answered, sources.redact, sources.reviewerWindow).values()],
-		readCheckpoint: readCheckpoint(sources.entries),
+		readCheckpoint: readCheckpoint(sources.entries, sources.operatorInstructions),
+		epoch: conversation.epoch,
 	};
 }
 
@@ -450,12 +533,22 @@ function actionSummary(action: AutoReviewAction, redact: (text: string) => strin
 	return text.length <= SUMMARY_MAX_CHARS ? text : `${text.slice(0, SUMMARY_MAX_CHARS - 1)}…`;
 }
 
-function plannedAction(action: AutoReviewAction, redact: (text: string) => string, window?: number): string {
+function plannedAction(
+	action: AutoReviewAction,
+	{ redact, reviewerWindow, mountedCommands }: AutoReviewContextSources,
+): string {
 	const clean = (text: string): string => sanitizeText(redact(text));
 	const args = deepWalkStrings(action.args ?? null, clean);
 	const json = JSON.stringify(args);
-	const max = ACTION_MAX_CHARS * windowScale(window);
+	const max = ACTION_MAX_CHARS * windowScale(reviewerWindow);
 	const existing = action.targets.filter(target => fs.existsSync(target));
+	// Provide registry facts only; neither the shell dispatch nor the effects of a command are inferred here.
+	const names =
+		action.toolName === "bash" && json.length <= max && isRecord(args) && typeof args.command === "string"
+			? mountedCommands?.()
+					.filter(name => json.includes(name))
+					.slice(0, MAX_NAMES)
+			: undefined;
 	return JSON.stringify(
 		{
 			tool: clean(action.toolName),
@@ -463,6 +556,7 @@ function plannedAction(action: AutoReviewAction, redact: (text: string) => strin
 			...(action.targets.length ? { writes: action.targets.map(clean) } : {}),
 			...(existing.length ? { already_exist: existing.map(clean) } : {}),
 			...(action.reason ? { approval_reason: clean(action.reason) } : {}),
+			omp_mounted_commands: names?.length ? names.map(clean) : undefined,
 			...(json.length <= max ? { arguments: args } : { arguments_preview: clip(json, max) }),
 		},
 		null,
@@ -480,8 +574,8 @@ export function buildAutoReviewInput(sources: AutoReviewContextSources, action: 
 		helperNote: subagent ? helperNote.trim() : undefined,
 		transcript: renderEntries(kept),
 		omitted: kept.size < entries.length,
-		mentions: renderEntries(firstMentions(kept, entries, action.args, redact, reviewerWindow)),
-		action: plannedAction(action, redact, reviewerWindow),
+		mentions: renderEntries(firstMentions(kept, entries, action, redact, reviewerWindow)),
+		action: plannedAction(action, sources),
 		blockRules: autoReviewOperator.block
 			.get(sources.settings)
 			.map(rule => `- ${sanitizeText(redact(rule))}`)

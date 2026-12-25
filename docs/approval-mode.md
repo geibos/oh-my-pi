@@ -134,7 +134,8 @@ The agent can edit a project's files, so an `AGENTS.md` or `CLAUDE.md` in a proj
 
 - The session as a transcript, in order: what you said, what the agent said and did, and the results of its tool calls. A reply like "yes" is shown after the proposal it answers.
 - The instruction files and rules above, each marked with who wrote it.
-- Short excerpts from earlier in the session, where a path, host or other name in the call first appeared, if the transcript no longer shows it. They tell the reviewer whether the agent made the thing it is about to change.
+- Earlier mentions of a target and possible Bash assignments behind a variable such as `$scratch`. These excerpts can explain a path, but they do not prove ownership or the variable's current value.
+- Names from the session's tool command registry that also appear in a Bash request. This helps distinguish local schema help from external programs. A name alone never approves an action.
 - The pending call: tool, working directory, write targets, which of those already exist, approval reason and arguments.
 
 What you said is kept first. The rest is cut to the newest entries that fit, and long text loses its middle, with a marker where something is missing. Named secrets are masked before review and in the displayed or saved rationale.
@@ -348,4 +349,4 @@ For `delete`, `move`, and `edit` patches containing deletion or rename operation
 
 Subagents normally run in `yolo` mode. The parent approves the `task` call. Per-tool denials still apply, and a call that needs a human answer is refused because subagents have no UI.
 
-In `auto-review`, subagents also run in `auto-review`. A subagent gets a snapshot of the root user's messages, submitted answers and instructions when it starts or resumes. Later changes to those instructions do not reach an already running subagent. The parent agent's assignment gives no permission and blocks nothing. If the reviewer cannot decide, the call is refused.
+In `auto-review`, subagents also run in `auto-review`. Their reviewers follow your messages, form answers and session instructions in the original root session, even for nested subagents. If you say “do not run those tests” while a review is pending, an outdated approval cannot be used. This does not cancel a command that already started. A new session does not send its instructions to previous subagents. The parent agent's assignment gives no permission and blocks nothing. If the reviewer cannot decide, the call is refused.

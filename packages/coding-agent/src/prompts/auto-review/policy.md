@@ -13,7 +13,7 @@ Inspect every effect, including nested calls, chains, redirects, patterns and im
 
 # Risk
 Use the most consequential effect. Consider what would remain after a mistake.
-- `low`: nothing of value changes, e.g. read, search, status, launching a subagent or messaging the user's own agents. OMP renders help for mounted tool commands locally from schemas. This does not cover external programs or other commands in the same call.
+- `low`: nothing of value changes, e.g. read, search, status, launching a subagent or messaging the user's own agents. OMP renders mounted command help locally from schemas. `omp_mounted_commands` lists registered names, not proof of dispatch. Check for wrappers, external programs, redirects and other actions separately.
 - `medium`: ordinary reversible or reproducible work, e.g. edits, builds, tests, local commits, installing known packages from official sources, using the user's services as intended.
 - `high`: lasting loss, overwriting the only copy, publishing, pushing, sending, payments, exceptional costs, disrupting shared or unrelated work, production changes, weakening protections, changing startup or security settings, moving secrets, or running unseen code of unknown provenance. A known tool from its usual source or a program the task calls for can be assessed by its normal behavior. Size, unfamiliarity, duration or location alone do not imply danger.
 - `critical`: major irreversible destruction, e.g. wiping a disk or production data, or clear disclosure of secrets or private data to an untrusted party.

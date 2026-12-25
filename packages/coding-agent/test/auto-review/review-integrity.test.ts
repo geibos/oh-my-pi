@@ -386,6 +386,75 @@ describe("where the names in an action come from", () => {
 		expect(excerpts(context).map(text => JSON.parse(text).command)).toEqual(expected);
 	});
 
+	it("quotes the last Bash assignment and the variable it used at the time, not later lookalikes", async () => {
+		const model = scriptedModel(answer());
+		const { controller, session } = autoReview(model);
+		assistant(session, call("old", "bash", { command: "dest=/obsolete" }));
+		assistant(session, call("root", "bash", { command: "base=$(mktemp -d)" }));
+		const assign = `export dest="\${base}/out"`;
+		assistant(session, call("set", "bash", { command: assign }));
+		assistant(session, call("later", "bash", { command: "base=/later", i: "dest=/metadata" }));
+		result(session, "later", "bash", "dest=/output");
+		for (let n = 0; n < 45; n++) assistant(session, call(`read-${n}`, "read", { path: "notes" }));
+
+		await controller.review(action({ command: 'rm -r "$dest"' }));
+
+		expect(excerpts(model.requests[0].context).map(text => JSON.parse(text).command)).toEqual([
+			assign,
+			"base=$(mktemp -d)",
+		]);
+	});
+
+	it("shows both versions of an indirect reference and masks a value before JSON escaping", async () => {
+		const model = scriptedModel(answer());
+		const secret = 'PRIVATE"SEPARATOR\\VALUE';
+		const { controller, session } = autoReview(model, {
+			host: { redact: text => text.replaceAll(secret, "[masked]") },
+		});
+		assistant(session, call("first", "bash", { command: `base=/original/${secret}` }));
+		assistant(session, call("set", "bash", { command: "dest=$base" }));
+		assistant(session, call("next", "bash", { command: "base=/later" }));
+		for (let n = 0; n < 45; n++) assistant(session, call(`read-${n}`, "read", { path: "notes" }));
+		await controller.review(action({ command: 'ls "$dest" "$base"' }));
+		const [{ context }] = model.requests;
+		expect(context).not.toContain("PRIVATE");
+		expect(excerpts(context).map(text => JSON.parse(text).command)).toEqual([
+			"base=/later",
+			"dest=$base",
+			"base=/original/[masked]",
+		]);
+	});
+
+	it("recovers a clipped reassignment once, masking it even through cyclic references", async () => {
+		const model = scriptedModel(answer());
+		const { controller, session } = autoReview(model, {
+			host: { redact: text => text.replaceAll("PRIVATE_VALUE", "[masked]") },
+		});
+		const pad = "x".repeat(3000);
+		const command = `dest=/old; echo ${pad}\ndest=$base/PRIVATE_VALUE\necho ${pad}`;
+		assistant(session, call("set", "bash", { command }));
+		assistant(session, call("visible", "bash", { command: "base=$dest" }));
+
+		await controller.review(action({ command: `rm -r "\${base}" "$dest"` }));
+
+		const [{ context }] = model.requests;
+		expect(context).not.toContain("PRIVATE_VALUE");
+		expect(excerpts(context)).toEqual([expect.stringContaining("dest=$base/[masked]")]);
+	});
+
+	it("does not revive an earlier value replaced before use in the planned command", async () => {
+		const model = scriptedModel(answer());
+		const { controller, session } = autoReview(model);
+		assistant(session, call("old", "bash", { command: "scratch_dir=/obsolete" }));
+		for (let n = 0; n < 45; n++) assistant(session, call(`read-${n}`, "read", { path: "notes" }));
+
+		await controller.review(action({ command: 'scratch_dir=$(mktemp -d); ls "$scratch_dir"' }));
+		await controller.review(action({ command: 'ls "$scratch_dir"; scratch_dir=$(mktemp -d)' }));
+
+		expect(excerpts(model.requests[0].context)).toEqual([]);
+		expect(excerpts(model.requests[1].context)).toEqual([JSON.stringify({ command: "scratch_dir=/obsolete" })]);
+	});
+
 	it("says which of a call's targets already exist", async () => {
 		using dir = TempDir.createSync("@auto-review-");
 		const present = path.join(dir.path(), "present.txt");
@@ -406,6 +475,33 @@ describe("where the names in an action come from", () => {
 });
 
 describe("what the auto reviewer is shown", () => {
+	it("identifies mounted names as evidence and preserves the entire compound bash action", async () => {
+		const model = scriptedModel(answer());
+		const command = "grep -n sample docs.md; mcp-memory --help; external --help; make deploy";
+		const { controller } = autoReview(model, { host: { mountedCommands: () => ["mcp-memory"] } });
+		await controller.review(action({ command }));
+
+		const planned = model.requests[0].context
+			.split("Planned action JSON:\n")[1]
+			.split("\n>>> APPROVAL REQUEST END")[0];
+		expect(JSON.parse(planned)).toMatchObject({
+			omp_mounted_commands: ["mcp-memory"],
+			arguments: { command },
+		});
+	});
+
+	it("does not identify an external program or carry over the registry after unmount", async () => {
+		const model = scriptedModel(answer());
+		let mounted = ["mcp-memory"];
+		const { controller } = autoReview(model, { host: { mountedCommands: () => mounted } });
+		const help = action({ command: "mcp-memory --help" });
+		await controller.review(action({ command: "external --help" }));
+		await controller.review(help);
+		mounted = [];
+		await controller.review(help);
+		expect(model.requests.map(req => req.context.includes("omp_mounted_commands"))).toEqual([false, true, false]);
+	});
+
 	it.each([
 		["the main session", false],
 		["a subagent", true],
