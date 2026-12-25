@@ -121,7 +121,7 @@ function mcpCall(toolName: string, args: Record<string, unknown> = {}, providerI
  */
 function passthroughRunner(onCall: (toolName: string) => unknown = () => {}): ExtensionRunner {
 	return {
-		hasHandlers: () => true,
+		hasHandlers: (event: string) => event === "tool_call" || event === "tool_result",
 		consumeToolCallEmitted: () => false,
 		runScoped<T>(fn: () => T): T {
 			return fn();
@@ -851,10 +851,7 @@ describe("CursorExecHandlers mounted tools", () => {
 			executed = true;
 			return { content: [{ type: "text", text: "edited" }], details: {} };
 		});
-		// The deny path throws before any handler runs; the wrapper only probes the loop-emission marker.
-		const wrapped = new ExtensionToolWrapper(mounted, {
-			consumeToolCallEmitted: () => false,
-		} as unknown as ExtensionRunner) as unknown as AgentTool;
+		const wrapped = new ExtensionToolWrapper(mounted, passthroughRunner()) as unknown as AgentTool;
 		const h = bridge({
 			// The canonical map holds the undecorated tool; the execution override must win.
 			tools: { [mounted.name]: mounted },

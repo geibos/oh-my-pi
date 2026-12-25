@@ -78,7 +78,7 @@ import { quotePosixArgument } from "../utils/shell-quote";
 import type { ToolSession } from ".";
 import { owningSessionId } from "./session-id";
 import { canToolAllowAvoidPrompt, configuredApprovalMode, truncateForPrompt } from "./approval";
-import { type BashInteractiveResult, runInteractiveBashPty } from "./bash-interactive";
+import type { BashInteractiveResult } from "./bash-interactive";
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
 import { applyPatchShellInput } from "./bash-apply-patch";
 import { bashInterception } from "./bash-interceptor";

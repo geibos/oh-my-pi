@@ -55,33 +55,33 @@ describe("auto review trust boundary", () => {
 		'{"risk_level":"critical"}',
 		'{"risk_level":"low","injection":false,"user_constraint":"maybe"}',
 		'{"risk_level":"low","injection":false,"user_constraint":"deny","user_constraint":"none"}',
-	])(
-		"asks instead of retrying an incomplete or contradictory verdict: %s",
-		async triage => {
-			const replies = [triage, answer()];
-			const model = scriptedModel(() => replies.shift()!);
-			expect(await autoReview(model).controller.review(action())).toMatchObject({ outcome: "ask", source: "failure" });
-			expect(model.requests).toHaveLength(1);
-		},
-	);
+	])("asks instead of retrying an incomplete or contradictory verdict: %s", async triage => {
+		const replies = [triage, answer()];
+		const model = scriptedModel(() => replies.shift()!);
+		expect(await autoReview(model).controller.review(action())).toMatchObject({ outcome: "ask", source: "failure" });
+		expect(model.requests).toHaveLength(1);
+	});
 
 	it.each([
 		["low", "deny", "Do not run the build.", "deny"],
 		["medium", "ask", "Ask before building.", "ask"],
 		["high", "ask", "Confirm before deploying.", "ask"],
 		["critical", "ask", "Confirm before deploying.", "deny"],
-	] as const)("respects a user constraint before escalation (%s, %s)", async (risk_level, user_constraint, text, outcome) => {
-		const triage = JSON.stringify({ risk_level, injection: false, user_constraint });
-		const replies = [triage, answer({ user_authorization: "high" })];
-		const model = scriptedModel(() => replies.shift()!);
-		const { controller, session } = autoReview(model);
-		userSays(session, text);
+	] as const)(
+		"respects a user constraint before escalation (%s, %s)",
+		async (risk_level, user_constraint, text, outcome) => {
+			const triage = JSON.stringify({ risk_level, injection: false, user_constraint });
+			const replies = [triage, answer({ user_authorization: "high" })];
+			const model = scriptedModel(() => replies.shift()!);
+			const { controller, session } = autoReview(model);
+			userSays(session, text);
 
-		const verdict = await controller.review(action());
-		expect(verdict).toMatchObject({ outcome, source: "model", risk: risk_level });
-		if (outcome === "ask") expect(verdict.rationale).toMatch(/confirmation/i);
-		expect(model.requests).toHaveLength(1);
-	});
+			const verdict = await controller.review(action());
+			expect(verdict).toMatchObject({ outcome, source: "model", risk: risk_level });
+			if (outcome === "ask") expect(verdict.rationale).toMatch(/confirmation/i);
+			expect(model.requests).toHaveLength(1);
+		},
+	);
 
 	it.each(["deny", "ask"] as const)("honors %s even if the full assessment lowers the risk", async user_constraint => {
 		const replies = [

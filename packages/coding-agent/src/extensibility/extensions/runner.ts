@@ -706,19 +706,27 @@ export class ExtensionRunner {
 		}
 		const controller = (this.#shadow = new AbortController());
 		const active = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-		void reviewer.shadow(action, active).then(
-			verdict => {
-				if (reviewer !== this.approvalReviewer || controller.signal.aborted) return;
-				const decision = verdict.source === "timeout" || verdict.source === "failure" ? verdict.source : verdict.outcome;
-				return this.emit({ type: "tool_shadow", decision, durationMs: verdict.durationMs });
-			},
-			() => {
-				if (reviewer !== this.approvalReviewer || controller.signal.aborted) return;
-				return this.emit({ type: "tool_shadow", decision: active.aborted ? "cancelled" : "failure", durationMs: 0 });
-			},
-		).finally(() => {
-			if (this.#shadow === controller) this.#shadow = undefined;
-		});
+		void reviewer
+			.shadow(action, active)
+			.then(
+				verdict => {
+					if (reviewer !== this.approvalReviewer || controller.signal.aborted) return;
+					const decision =
+						verdict.source === "timeout" || verdict.source === "failure" ? verdict.source : verdict.outcome;
+					return this.emit({ type: "tool_shadow", decision, durationMs: verdict.durationMs });
+				},
+				() => {
+					if (reviewer !== this.approvalReviewer || controller.signal.aborted) return;
+					return this.emit({
+						type: "tool_shadow",
+						decision: active.aborted ? "cancelled" : "failure",
+						durationMs: 0,
+					});
+				},
+			)
+			.finally(() => {
+				if (this.#shadow === controller) this.#shadow = undefined;
+			});
 	}
 
 	#trackUserWait?: UserWaitTracker;
@@ -2275,7 +2283,7 @@ export class ExtensionRunner {
 			resolvePlanReview: (reviewId, choice, input) => this.#resolvePlanReviewFn(reviewId, choice, input),
 			getPendingPlanReview: () => this.#getPendingPlanReviewFn(),
 			openPlanReview: () => this.#openPlanReviewFn(),
-			currentApprovalMode: () => this.settings ? configuredApprovalMode(this.settings) : undefined,
+			currentApprovalMode: () => (this.settings ? configuredApprovalMode(this.settings) : undefined),
 			resolveToolApproval: (approvalId, answer) => this.approvalBroker.resolve(approvalId, answer),
 			getPendingToolApprovals: () => this.approvalBroker.list(),
 			// Live: a context saved before or across a host rebind sees the current controls.
@@ -2527,7 +2535,10 @@ export class ExtensionRunner {
 	}
 
 	async emit<TEvent extends RunnerEmitEvent>(event: TEvent): Promise<RunnerEmitResult<TEvent>> {
-		if (this.#shadow && ["session_shutdown", "session_switch", "session_tree", "session_branch", "session_clear"].includes(event.type)) {
+		if (
+			this.#shadow &&
+			["session_shutdown", "session_switch", "session_tree", "session_branch", "session_clear"].includes(event.type)
+		) {
 			this.#shadow.abort();
 			this.#shadow = undefined;
 		}

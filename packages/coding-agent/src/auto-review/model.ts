@@ -82,8 +82,11 @@ export function createAutoReviewModel(deps: AutoReviewModelDeps): AutoReviewMode
 		signal: AbortSignal,
 	): Promise<AutoReviewCompletion> => {
 		const { model } = candidate;
-		if ([model.compat, model.compatConfig].some(value =>
-			value && "extraBody" in value && value.extraBody && Object.keys(value.extraBody).length > 0)) {
+		if (
+			[model.compat, model.compatConfig].some(
+				value => value && "extraBody" in value && value.extraBody && Object.keys(value.extraBody).length > 0,
+			)
+		) {
 			throw new Error("Reviewer request overrides are not supported");
 		}
 		const sessionId = deps.sessionId();
@@ -127,7 +130,8 @@ export function createAutoReviewModel(deps: AutoReviewModelDeps): AutoReviewMode
 			response.provider !== model.provider ||
 			response.model !== model.id ||
 			response.content.some(part => part.type === "toolCall")
-		) throw new Error("Reviewer response was incomplete or came from an unexpected model");
+		)
+			throw new Error("Reviewer response was incomplete or came from an unexpected model");
 		return { text: replyText(response), model: formatModelString(model) };
 	};
 
