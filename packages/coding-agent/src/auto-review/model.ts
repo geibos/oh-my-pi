@@ -1,17 +1,19 @@
 /**
  * The chat model behind the auto reviewer: the `autoReview` model role, which follows the `judge` role
- * and its fallback chain when unset, then the session's own model.
+ * and its fallback chain when unset.
  */
 import { type AssistantMessage, completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import { type Model, modelKind } from "@oh-my-pi/pi-catalog/types";
+import { untilAborted } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import {
 	formatModelString,
 	formatModelStringWithRouting,
 	type RoleChainCandidate,
+	resolveModelRoleValue,
 	resolveRoleChain,
 } from "../config/model-resolver";
 import { roleCandidatePool } from "../config/model-roles";
@@ -24,12 +26,14 @@ import {
 	type AutoReviewModel,
 	autoReviewNote,
 } from "./reviewer";
+import { cfgRetryFallbackChains } from "../session/settings";
+import { cfgAutoReviewAppendDefaultModel } from "./settings";
 import type { AutoReviewModelStatus } from "./types";
 
 export interface AutoReviewModelDeps {
 	settings: Settings;
 	registry: ModelRegistry;
-	/** The session's active model: the last candidate, and the provider `models.offline` restricts to. */
+	/** The session's active model determines which provider `models.offline` permits. */
 	sessionModel(): Model | undefined;
 	sessionId(): string | undefined;
 	/** Where review completions are billed. */
@@ -47,18 +51,18 @@ const REVIEW_MAX_TOKENS = 2_048;
 function reviewerCandidates(deps: AutoReviewModelDeps): RoleChainCandidate[] {
 	const authority = deps.settings.grantAuthority();
 	const pool = roleCandidatePool("autoReview", authority, deps.registry);
-	const candidates: RoleChainCandidate[] = [];
-	const routes = new Set<string>();
-	const add = (candidate: RoleChainCandidate): void => {
-		const route = formatModelStringWithRouting(candidate.model);
-		if (routes.has(route)) return;
-		routes.add(route);
-		candidates.push(candidate);
-	};
-	for (const candidate of resolveRoleChain("autoReview", authority, pool)) add(candidate);
-	const sessionModel = deps.sessionModel();
-	if (sessionModel && modelKind(sessionModel) === "chat") add({ model: sessionModel, explicit: false });
-	return allowedJudgeCandidates(candidates, authority, sessionModel);
+	const candidates = resolveRoleChain("autoReview", authority, pool);
+	const chain = cfgRetryFallbackChains.get(authority).autoReview;
+	if (chain?.length !== 0 && cfgAutoReviewAppendDefaultModel.get(authority)) {
+		const { model, thinkingLevel } = resolveModelRoleValue("@default", pool, { settings: authority });
+		if (model && modelKind(model) === "chat") {
+			const route = formatModelStringWithRouting(model);
+			if (!candidates.some(candidate => formatModelStringWithRouting(candidate.model) === route)) {
+				candidates.push({ model, thinkingLevel, explicit: true });
+			}
+		}
+	}
+	return allowedJudgeCandidates(candidates, authority, deps.sessionModel());
 }
 
 function reviewEffort(candidate: RoleChainCandidate): Effort | undefined {
@@ -76,6 +80,16 @@ function replyText(message: AssistantMessage): string {
 
 /** The reviewer model a session's auto review consults. */
 export function createAutoReviewModel(deps: AutoReviewModelDeps): AutoReviewModel {
+	let owner = deps.sessionId();
+	let switches = 0;
+	let lastFallback: string | undefined;
+	const followSession = () => {
+		const current = deps.sessionId();
+		if (owner === current) return;
+		owner = current;
+		switches = 0;
+		lastFallback = undefined;
+	};
 	const completeOn = async (
 		candidate: RoleChainCandidate,
 		request: AutoReviewCompletionRequest,
@@ -139,34 +153,65 @@ export function createAutoReviewModel(deps: AutoReviewModelDeps): AutoReviewMode
 		status(): AutoReviewModelStatus {
 			const candidates = reviewerCandidates(deps);
 			// A stored credential is enough here; `complete` resolves and refreshes the real key.
-			const usable = candidates.find(candidate => deps.registry.hasConfiguredAuth(candidate.model));
-			if (usable) {
-				const { contextWindow } = usable.model;
-				return { kind: "ok", model: formatModelString(usable.model), ...(contextWindow && { contextWindow }) };
+			followSession();
+			const usable = candidates.filter(candidate => deps.registry.hasConfiguredAuth(candidate.model));
+			if (usable.length) {
+				const chain = usable.map(({ model }) => formatModelStringWithRouting(model));
+				let contextWindow: number | undefined;
+				for (const { model } of usable) {
+					if (model.contextWindow && (!contextWindow || model.contextWindow < contextWindow)) {
+						contextWindow = model.contextWindow;
+					}
+				}
+				return {
+					kind: "ok",
+					model: chain[0]!,
+					chain,
+					switches,
+					lastFallback,
+					...(contextWindow && { contextWindow }),
+				};
 			}
 			const reason = candidates[0]
 				? autoReviewNote({ kind: "status-no-credential", model: formatModelString(candidates[0].model) })
 				: autoReviewNote({ kind: "status-no-model" });
 			return { kind: "unavailable", reason };
 		},
-		async complete(request, signal) {
+		async complete(request, signal, budget) {
+			followSession();
+			const session = owner;
 			let failure: unknown;
-			for (const candidate of reviewerCandidates(deps)) {
-				if (signal.aborted) break;
-				if (!(await deps.registry.getApiKey(candidate.model, deps.sessionId(), { signal }))) {
-					failure ??= new Error(`no credential for ${formatModelString(candidate.model)}`);
-					continue;
+			const candidates = reviewerCandidates(deps).filter(
+				({ model }) =>
+					!budget.failedRoutes?.has(formatModelStringWithRouting(model)) && deps.registry.hasConfiguredAuth(model),
+			);
+			for (const [index, candidate] of candidates.entries()) {
+				signal.throwIfAborted();
+				if (session !== deps.sessionId()) throw new AIError.AbortError("review session changed");
+				if (index > 0) {
+					switches++;
+					lastFallback = formatModelStringWithRouting(candidate.model);
 				}
+				const remaining = candidates.length - index;
+				const share = Math.max(1, Math.floor((budget.expiresAt - performance.now()) / remaining));
+				const attempt =
+					remaining === 1 || !Number.isFinite(share)
+						? signal
+						: AbortSignal.any([signal, AbortSignal.timeout(share)]);
 				try {
-					return await completeOn(candidate, request, signal);
+					return await untilAborted(attempt, async () => {
+						const key = await deps.registry.getApiKey(candidate.model, deps.sessionId(), { signal: attempt });
+						attempt.throwIfAborted();
+						if (!key) throw new Error(`no credential for ${formatModelString(candidate.model)}`);
+						return completeOn(candidate, request, attempt);
+					});
 				} catch (error) {
-					if (signal.aborted) throw error;
+					signal.throwIfAborted();
+					(budget.failedRoutes ??= new Set()).add(formatModelStringWithRouting(candidate.model));
 					failure = error;
 				}
 			}
-			if (signal.aborted) {
-				throw signal.reason instanceof Error ? signal.reason : new AIError.AbortError("auto review aborted");
-			}
+			signal.throwIfAborted();
 			throw failure ?? new Error("no reviewer model is available");
 		},
 	};

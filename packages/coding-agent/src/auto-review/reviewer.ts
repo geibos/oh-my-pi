@@ -24,12 +24,22 @@ export interface AutoReviewCompletion {
 	model: string;
 }
 
+/** Shared by triage and full assessment, never by concurrent calls. */
+interface ReviewBudget {
+	expiresAt: number;
+	failedRoutes?: Set<string>;
+}
+
 /** The model behind the reviewer; tests script it. */
 export interface AutoReviewModel {
 	/** The model a review would run on now, or why none can. */
 	status(): AutoReviewModelStatus;
 	/** @throws when no model answers, or with the signal's reason when it aborts. */
-	complete(request: AutoReviewCompletionRequest, signal: AbortSignal): Promise<AutoReviewCompletion>;
+	complete(
+		request: AutoReviewCompletionRequest,
+		signal: AbortSignal,
+		budget: ReviewBudget,
+	): Promise<AutoReviewCompletion>;
 }
 
 /** A verdict before the controller times it and masks named secrets in its rationale. */
@@ -142,9 +152,15 @@ export async function runAutoReview(
 	model: AutoReviewModel,
 	context: string,
 	signal: AbortSignal,
+	expiresAt = Number.POSITIVE_INFINITY,
 ): Promise<AutoReviewJudgment> {
+	const budget: ReviewBudget = { expiresAt };
 	const assess = async (riskOnly: boolean): Promise<AutoReviewJudgment> => {
-		const reply = await model.complete({ system: prompt.render(policyPrompt, { riskOnly }), context }, signal);
+		const reply = await model.complete(
+			{ system: prompt.render(policyPrompt, { riskOnly }), context },
+			signal,
+			budget,
+		);
 		const assessment = parseAssessment(reply.text, riskOnly);
 		if (!assessment) {
 			if (riskOnly && !reply.text.includes("{")) return assess(false);

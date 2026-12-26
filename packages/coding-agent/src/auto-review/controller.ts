@@ -44,6 +44,11 @@ import type {
 
 type SessionIdentity = string | SessionHeader | null;
 
+function reviewDeadline(settings: Settings) {
+	const ms = autoReviewOperator.timeoutMs.get(settings);
+	return { expiresAt: performance.now() + ms, timeout: AbortSignal.timeout(ms) };
+}
+
 /** What a controller reads from, and reports to, the session it belongs to. */
 export interface AutoReviewHost {
 	readonly settings: Settings;
@@ -282,7 +287,7 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 	async shadow(action: AutoReviewAction, signal: AbortSignal): Promise<AutoReviewVerdict> {
 		const started = performance.now();
 		const status = this.#host.model.status();
-		const timeout = AbortSignal.timeout(autoReviewOperator.timeoutMs.get(this.#host.settings));
+		const timeout = reviewDeadline(this.#host.settings);
 		const input = buildAutoReviewInput(this.#sources(status), action);
 		const judgment = await this.#consult(input.context, status, timeout, signal);
 		return {
@@ -340,7 +345,7 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 	async #judge(action: AutoReviewAction, sessionId: SessionIdentity, signal?: AbortSignal): Promise<PreparedVerdict> {
 		const status = this.#host.model.status();
 		const started = performance.now();
-		const timeout = AbortSignal.timeout(autoReviewOperator.timeoutMs.get(this.#host.settings));
+		const timeout = reviewDeadline(this.#host.settings);
 		for (;;) {
 			const input = buildAutoReviewInput(this.#sources(status), action);
 			const settled = this.#settled(input, action);
@@ -465,7 +470,7 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 	async #consult(
 		context: string,
 		status: AutoReviewModelStatus,
-		timeout: AbortSignal,
+		{ timeout, expiresAt }: ReturnType<typeof reviewDeadline>,
 		signal?: AbortSignal,
 	): Promise<AutoReviewJudgment> {
 		const { model, settings } = this.#host;
@@ -473,7 +478,7 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 		const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
 		try {
 			// Raced against the deadline too, so a model that ignores its signal cannot hold the call.
-			return await untilAborted(deadline, () => runAutoReview(model, context, deadline));
+			return await untilAborted(deadline, () => runAutoReview(model, context, deadline, expiresAt));
 		} catch (error) {
 			if (signal?.aborted) throw error;
 			if (timeout.aborted) {

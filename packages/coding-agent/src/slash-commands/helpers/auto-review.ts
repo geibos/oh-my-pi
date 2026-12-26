@@ -81,8 +81,10 @@ function setAutoReview(session: AutoReviewSession, enable: boolean): ApprovalMod
 }
 
 /** The reviewer model line: its name, or why none can run. */
-function reviewerLine(session: AutoReviewSession): string {
-	const status = session.autoReview.modelStatus ?? session.autoReview.reviewerStatus();
+function reviewerLine(
+	session: AutoReviewSession,
+	status = session.autoReview.modelStatus ?? session.autoReview.reviewerStatus(),
+): string {
 	if (status.kind === "ok") return `Reviewer: ${sanitizeDisplayLine(status.model)}`;
 	return `Reviewer: unavailable (${sanitizeDisplayLine(status.reason)}); risky calls ask you instead`;
 }
@@ -104,11 +106,19 @@ export function permissionsReply(args: string, session: AutoReviewSession, tui: 
 export function autoReviewStatusText(session: AutoReviewSession): string {
 	const on = session.approvalMode === "auto-review";
 	const { stats } = session.autoReview;
+	const status = session.autoReview.reviewerStatus();
 	const lines = [
 		on ? "Auto review: on" : `Auto review: off (approval mode ${session.approvalMode})`,
-		reviewerLine(session),
-		`Reviews: ${stats.reviews} · allowed ${stats.allowed} · denied ${stats.denied} · escalated ${stats.escalated} · failed ${stats.failures}`,
+		reviewerLine(session, status),
 	];
+	if (status.kind === "ok" && status.chain) {
+		lines.push(`Chain: ${status.chain.map(name => sanitizeDisplayLine(name)).join(" → ")}`);
+		const last = status.lastFallback ? ` · last: ${sanitizeDisplayLine(status.lastFallback)}` : "";
+		lines.push(`Fallback switches: ${status.switches ?? 0}${last}`);
+	}
+	lines.push(
+		`Reviews: ${stats.reviews} · allowed ${stats.allowed} · denied ${stats.denied} · escalated ${stats.escalated} · failed ${stats.failures}`,
+	);
 	if (stats.reviews > 0) lines.push(`Mean review time: ${formatDuration(Math.round(stats.meanLatencyMs))}`);
 	return lines.join("\n");
 }

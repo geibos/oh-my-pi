@@ -146,7 +146,11 @@ Auto review needs no special model: any everyday chat model works. It was tuned 
 
 The model first identifies user constraints, then assesses risk and untrusted instructions. A prohibition or a required confirmation takes precedence over a routine risk rating. Only a high-risk call without a veto or checkpoint needs a second assessment of authorization. A response with no assessment can also trigger a second pass.
 
-The reviewer runs on the `autoReview` model role. Unset, the role follows the `judge` role and its fallback chain (`@tiny`, `@smol`, `@default`), drawing only chat models, then the session's own model. It uses the role's effort, `low` by default. Model roles and the `autoReview.*` settings are read from your own configuration only; a project's config cannot change them. The model is checked when auto review turns on and at session start.
+The `autoReview` role uses chat models only and follows `judge` when unset. Omit `retry.fallbackChains.autoReview` for OMP's standard chain, set it to `[]` for no fallback, or list just the backup selectors in order. The active chat model is not added implicitly. Set `autoReview.appendDefaultModel: true` to append `@default` unless the list is empty. You can also put `@default` directly in the list. Only operator settings apply. A backup provider receives the review context, so choose providers you trust.
+
+`/auto-review status` shows the available chain and the number of switches in this session, including attempts that failed. The last destination is not necessarily the model that returned the verdict.
+
+If a reviewer stalls, the next configured model gets a turn within the same timeout. Each attempt gets an equal share of the remaining time, including credential lookup. For example, with two models and a 60-second limit, the first gets up to 30 seconds. An earlier failure leaves more time for the next model. A valid denial or request for confirmation is final. If no model can answer, you are asked; without a UI the call is refused.
 
 The review policy started from the guardian of [OpenAI Codex](https://github.com/openai/codex) (Apache-2.0, Copyright 2025 OpenAI).
 

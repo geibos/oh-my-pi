@@ -49,7 +49,14 @@ export interface AutoReviewStats {
 }
 
 export type AutoReviewModelStatus =
-	| { readonly kind: "ok"; readonly model: string; readonly contextWindow?: number }
+	| {
+			readonly kind: "ok";
+			readonly model: string;
+			readonly contextWindow?: number;
+			readonly chain?: readonly string[];
+			readonly switches?: number;
+			readonly lastFallback?: string;
+	  }
 	| { readonly kind: "unavailable"; readonly reason: string };
 
 /** Session-scoped auto review state the UI reads. Owned by the session; never process-global. */

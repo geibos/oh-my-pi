@@ -14,6 +14,8 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { createAutoReviewModel } from "@oh-my-pi/pi-coding-agent/auto-review/model";
+import { action, answer, autoReview } from "./auto-review/harness";
 import { cfgJudgmentAttemptTimeoutMs, cfgModelRoles } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -191,6 +193,111 @@ const mockChat = (text: (model: Model<Api>, context: Context) => string) =>
 		const response = reply(model, text(model, context));
 		return response;
 	});
+
+describe("auto review fallback", () => {
+	it.each([
+		[undefined, false, [ONLINE!, VISION_CHAT]],
+		[[], true, [ONLINE!]],
+		[[ref(TEXT_ONLY)], false, [ONLINE!, TEXT_ONLY]],
+		[[ref(TEXT_ONLY)], true, [ONLINE!, TEXT_ONLY, VISION_CHAT]],
+		[[ref(TEXT_ONLY), "@default"], false, [ONLINE!, TEXT_ONLY, VISION_CHAT]],
+	] as const)("resolves explicit chain %j with appendDefaultModel=%s", (chain, append, expected) => {
+		const settings = Settings.isolated({
+			modelRoles: { autoReview: ref(ONLINE!), default: ref(VISION_CHAT) },
+			...(chain && { "retry.fallbackChains": { autoReview: [...chain] } }),
+			"autoReview.appendDefaultModel": append,
+		});
+		const model = createAutoReviewModel({
+			settings,
+			registry: makeRegistry([ONLINE!, TEXT_ONLY, VISION_CHAT, ONLINE_BACKUP], KEYS),
+			sessionId: () => "review",
+			sessionModel: () => ONLINE_BACKUP,
+			usageLedger: () => undefined,
+		});
+		expect(model.status()).toMatchObject({ chain: expected.map(ref) });
+	});
+
+	function reviewer(timeoutMs = 500) {
+		const registry = makeRegistry([ONLINE!, ONLINE_BACKUP], KEYS);
+		const settings = Settings.isolated({
+			modelRoles: { autoReview: ref(ONLINE!) },
+			"retry.fallbackChains": { autoReview: [ref(ONLINE_BACKUP)] },
+		});
+		const model = createAutoReviewModel({
+			settings,
+			registry,
+			sessionId: () => "review",
+			sessionModel: () => ONLINE_BACKUP,
+			usageLedger: () => undefined,
+		});
+		const { controller } = autoReview(model, { settings: { "autoReview.timeoutMs": timeoutMs } });
+		return { controller, registry };
+	}
+
+	it("reserves time for a backup even when authentication ignores cancellation", async () => {
+		const { controller, registry } = reviewer();
+		const attempts: string[] = [];
+		vi.spyOn(registry, "getApiKey").mockImplementation(async model => {
+			attempts.push(model.id);
+			if (model.id === ONLINE!.id) return Promise.withResolvers<undefined>().promise;
+			return "fixture";
+		});
+		mockChat(() => answer({ user_constraint: "deny" }));
+		expect(await controller.review(action())).toMatchObject({ outcome: "deny", model: ref(ONLINE_BACKUP) });
+		expect(attempts).toEqual([ONLINE!.id, ONLINE_BACKUP.id]);
+	});
+
+	it("uses the configured backup if the primary credential lookup fails", async () => {
+		const { controller, registry } = reviewer();
+		vi.spyOn(registry, "getApiKey").mockImplementation(async model => {
+			if (model.id === ONLINE!.id) throw new Error("credential provider offline");
+			return "fixture";
+		});
+		const spy = mockChat(() => answer());
+		expect(await controller.review(action())).toMatchObject({ outcome: "allow", model: ref(ONLINE_BACKUP) });
+		expect(spy).toHaveBeenCalledTimes(1);
+	});
+
+	it("keeps the backup for full assessment after a stalled first model", async () => {
+		const { controller } = reviewer();
+		const attempts: string[] = [];
+		vi.spyOn(ai, "completeSimple").mockImplementation(async model => {
+			attempts.push(model.id);
+			if (model.id === ONLINE!.id) return Promise.withResolvers<AssistantMessage>().promise;
+			return reply(model, answer({ risk_level: "high", user_authorization: "high" }));
+		});
+		expect((await controller.review(action())).outcome).toBe("allow");
+		expect(attempts).toEqual([ONLINE!.id, ONLINE_BACKUP.id, ONLINE_BACKUP.id]);
+		expect(controller.reviewerStatus()).toMatchObject({ switches: 1, lastFallback: ref(ONLINE_BACKUP) });
+	});
+
+	it.each(["deny", "ask"] as const)("never retries a valid %s", async user_constraint => {
+		const { controller } = reviewer();
+		const spy = mockChat(() => answer({ user_constraint }));
+		expect((await controller.review(action())).outcome).toBe(user_constraint);
+		expect(spy).toHaveBeenCalledTimes(1);
+	});
+
+	it("asks when both models stall", async () => {
+		const { controller } = reviewer(200);
+		const spy = vi
+			.spyOn(ai, "completeSimple")
+			.mockImplementation(() => Promise.withResolvers<AssistantMessage>().promise);
+		expect(await controller.review(action())).toMatchObject({ outcome: "ask", source: "timeout" });
+		expect(spy).toHaveBeenCalledTimes(2);
+	});
+
+	it("does not start a backup on caller cancellation", async () => {
+		const { controller } = reviewer();
+		const abort = new AbortController();
+		const spy = mockChat(() => {
+			abort.abort();
+			return answer();
+		});
+		await expect(controller.review(action(), abort.signal)).rejects.toThrow();
+		expect(spy).toHaveBeenCalledTimes(1);
+	});
+});
 
 const imagesOf = (content: unknown) =>
 	Array.isArray(content) ? content.filter((block): block is ImageContent => block.type === "image") : [];

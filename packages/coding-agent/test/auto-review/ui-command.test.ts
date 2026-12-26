@@ -279,6 +279,17 @@ describe("/auto-review", () => {
 		expect(text).toContain("Reviewer: unavailable (no credentials)");
 	});
 
+	test("status reads the live chain and reports actual switches, not the cached primary", async () => {
+		const { stand } = session({
+			mode: "auto-review",
+			modelStatus: { kind: "ok", model: "old" },
+			reviewer: { kind: "ok", model: "primary", chain: ["primary", "backup"], switches: 2, lastFallback: "backup" },
+		});
+		const { output } = await dispatch("/auto-review status", stand);
+		expect(output).toContain("Reviewer: primary");
+		expect(output).toContain("Chain: primary → backup");
+		expect(output).toContain("Fallback switches: 2 · last: backup");
+	});
 	test("status names the reviewer a review would run on before auto review is on", async () => {
 		const { stand } = session({ mode: "write", reviewer: { kind: "ok", model: "anthropic/claude-haiku" } });
 		const { output } = await dispatch("/auto-review status", stand);

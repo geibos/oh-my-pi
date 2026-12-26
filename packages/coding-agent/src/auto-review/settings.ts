@@ -28,6 +28,19 @@ function validatePositiveInteger(id: string, max = Number.POSITIVE_INFINITY): (r
 /** How many of the current turn's latest reviews `autoReview.maxRecentDenials` counts denials in. */
 export const AUTO_REVIEW_DENIAL_WINDOW = 50;
 
+export const cfgAutoReviewAppendDefaultModel = register({
+	id: "autoReview.appendDefaultModel",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "interaction",
+		group: "Approvals",
+		label: "Append Default Chat Model",
+		description: "Try @default last for auto review. An explicitly empty fallback list still disables fallback.",
+		condition: "autoReviewRulesNotProject",
+	},
+});
+
 export const cfgAutoReviewTimeoutMs = register({
 	id: "autoReview.timeoutMs",
 	type: "number",

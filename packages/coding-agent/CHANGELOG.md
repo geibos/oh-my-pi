@@ -4,6 +4,8 @@
 
 ### Added
 
+- Auto review reserves time for fallback models when a reviewer stalls, without extending the overall timeout.
+- `/auto-review status` shows the active fallback chain and switch count. Use `retry.fallbackChains.autoReview` to choose backups and `autoReview.appendDefaultModel` to include the default chat model last.
 - Extensions can veto the final tool input after rewrites, even when the host permits it without a dialog.
 - The omp-auto compatible build supports non-enforcing review samples, separates instructions from untrusted files, and keeps reviewed children attached to their parent.
 - Running subagents now follow your updated instructions in auto review. The reviewer can see earlier Bash variable assignments and recognize local help for mounted tool commands. The delegation and assignment tracking adapt [Guard by @MilesCranmerBot](https://github.com/can1357/oh-my-pi/pull/23798).
