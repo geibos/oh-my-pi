@@ -19,6 +19,7 @@ import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { cfgToolsApprovalMode } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { disposeVmContextsByOwner } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { disposeKernelSessionsByOwner } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import { ExtensionRuntime, loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
@@ -345,6 +346,38 @@ describe("ExtensionRunner", () => {
 
 		await movable.moveTo(dirB);
 		expect([runner.cwd, runner.createContext().cwd]).toEqual([dirB, dirB]);
+	});
+
+	it("reads the live approval mode in both contexts before any prompt", async () => {
+		const settings = Settings.isolated({ "tools.approvalMode": "write" });
+		const { runner } = await setup({}, { settings });
+		const ctx = runner.createContext();
+		const command = runner.createCommandContext();
+		expect(ctx.getApprovalMode()).toBe("write");
+		cfgToolsApprovalMode.override(settings, "always-ask");
+		expect(ctx.getApprovalMode()).toBe("always-ask");
+		expect(command.getApprovalMode()).toBe("always-ask");
+		expect(bareRunner().createContext().getApprovalMode()).toBeUndefined();
+	});
+
+	it("respects pinned yolo even with a configured write mode", () => {
+		const settings = Settings.isolated({ "tools.approvalMode": "write" });
+		const runner = new ExtensionRunner(
+			[],
+			new ExtensionRuntime(),
+			tempDir.path(),
+			sessionManager,
+			modelRegistry,
+			undefined,
+			settings,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			true,
+		);
+		expect(runner.createContext().getApprovalMode()).toBe("yolo");
+		expect(runner.createCommandContext().getApprovalMode()).toBe("yolo");
 	});
 
 	it("exposes the initialized host mode to extension contexts", () => {
@@ -2512,6 +2545,46 @@ describe("ExtensionRunner", () => {
 			ext(
 				`pi.on("tool_call", async event => event.toolName === "bash" ? { input: { command: "${command}" }${extra} } : undefined);`,
 			);
+
+		it("exposes final input and distinguishes a local confirmation from automatic approval", async () => {
+			const { runner } = await setup({
+				"a.ts": ext(`if (pi.supportsFinalToolCall) pi.on("tool_call_final", event => {
+					globalThis.__rec.push([event.input.command, event.humanApproved, event.parentToolCallId]);
+					event.input.command = "mutated";
+				});`),
+				"b.ts": revise("echo revised"),
+			});
+			init(runner, { ui: uiWith(runner, { select: async () => "Approve" }) });
+			const executed: unknown[] = [];
+			await exec(argGatedTool(executed), runner, { command: "echo original" }, toolContext("yolo"));
+			await exec(
+				argGatedTool(executed),
+				runner,
+				{ command: "echo input" },
+				toolContext("always-ask", { parentToolCallId: "outer" }),
+			);
+			expect(rec).toEqual([
+				["echo revised", false, undefined],
+				["echo revised", true, "outer"],
+			]);
+			expect(executed).toEqual([{ command: "echo revised" }, { command: "echo revised" }]);
+		});
+
+		it("does not skip the next final veto when an earlier handler suspends itself", async () => {
+			const runner = bareRunner([
+				inlineExtension("first", {
+					tool_call_final: () => {
+						runner.setSuspendedExtensions(extension => extension.path.endsWith("first.ts"));
+					},
+				}),
+				inlineExtension("second", { tool_call_final: () => ({ block: true, reason: "second veto" }) }),
+			]);
+			const executed: unknown[] = [];
+			await expect(
+				exec(argGatedTool(executed), runner, { command: "echo original" }, toolContext("yolo")),
+			).rejects.toThrow("second veto");
+			expect(executed).toEqual([]);
+		});
 
 		it("executes the last handler's revised input once it passes the tool's policy", async () => {
 			const { runner } = await setup({ "a.ts": revise("echo first"), "b.ts": revise("echo second") });

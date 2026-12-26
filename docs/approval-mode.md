@@ -152,7 +152,7 @@ The `autoReview` role uses chat models only and follows `judge` when unset. Omit
 
 If a reviewer stalls, the next configured model gets a turn within the same timeout. Each attempt gets an equal share of the remaining time, including credential lookup. For example, with two models and a 60-second limit, the first gets up to 30 seconds. An earlier failure leaves more time for the next model. A valid denial or request for confirmation is final. If no model can answer, you are asked; without a UI the call is refused.
 
-The review policy started from the guardian of [OpenAI Codex](https://github.com/openai/codex) (Apache-2.0, Copyright 2025 OpenAI).
+For third-party notices and licenses, run `omp --license`.
 
 ### Denial limits
 

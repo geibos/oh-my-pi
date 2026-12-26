@@ -45,7 +45,7 @@ import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { SessionHeader } from "../../session/session-entries";
 import type { SessionManager } from "../../session/session-manager";
 import type { ApprovalRecordSink } from "../../session/tool-approval-records";
-import { ApprovalBroker, configuredApprovalMode } from "../../tools/approval";
+import { ApprovalBroker, resolveApprovalFromContext } from "../../tools/approval";
 import type { ApprovalReviewer } from "../../tools/approval-review";
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
@@ -1044,6 +1044,7 @@ export class ExtensionRunner {
 		private readonly agent: ExtensionAgentIdentity = TOP_LEVEL_AGENT,
 		/** Builds `ctx.annotations`; supplied by the host that wires the bundled `/annotate` command. */
 		createAnnotations?: ExtensionAnnotationsFactory,
+		private readonly autoApprove = false,
 	) {
 		this.#uiContext = noOpUIContext;
 		this.#getMemoryFn = getMemory;
@@ -2283,7 +2284,10 @@ export class ExtensionRunner {
 			resolvePlanReview: (reviewId, choice, input) => this.#resolvePlanReviewFn(reviewId, choice, input),
 			getPendingPlanReview: () => this.#getPendingPlanReviewFn(),
 			openPlanReview: () => this.#openPlanReviewFn(),
-			currentApprovalMode: () => (this.settings ? configuredApprovalMode(this.settings) : undefined),
+			getApprovalMode: () =>
+				this.settings
+					? resolveApprovalFromContext({ settings: this.settings, autoApprove: this.autoApprove }).approvalMode
+					: undefined,
 			resolveToolApproval: (approvalId, answer) => this.approvalBroker.resolve(approvalId, answer),
 			getPendingToolApprovals: () => this.approvalBroker.list(),
 			// Live: a context saved before or across a host rebind sees the current controls.
@@ -2891,7 +2895,9 @@ export class ExtensionRunner {
 		let result: ToolCallEventResult | undefined;
 		const aggregated = { input: undefined as ToolCallEventResult["input"], additionalContext: [] as string[] };
 
-		for (const ext of this.extensions) {
+		// Suspending an extension during a final check must not skip the next veto.
+		const extensions = event.type === "tool_call_final" ? this.extensions.slice() : this.extensions;
+		for (const ext of extensions) {
 			const handlers = ext.handlers.get(event.type);
 			if (!handlers || handlers.length === 0) continue;
 

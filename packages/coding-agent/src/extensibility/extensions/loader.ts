@@ -210,7 +210,8 @@ export class ExtensionRuntime implements IExtensionRuntime {
  * Action methods delegate to the shared runtime.
  */
 class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
-	readonly finalToolCallVersion = 1 as const;
+	readonly supportsFinalToolCall = true as const;
+	readonly supportsAutoReview = true as const;
 	readonly logger = logger;
 	readonly typebox = TypeBox;
 	readonly arktype = type;
