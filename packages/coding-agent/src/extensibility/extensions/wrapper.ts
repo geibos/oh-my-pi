@@ -350,8 +350,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		const approvalSettings = context?.settings ?? this.runner.sessionSettings;
 		const hasFinalGate = this.runner.hasHandlers("tool_call_final");
 		const generation = hasFinalGate ? approvalSettings?.approvalGeneration : undefined;
-		const session = hasFinalGate ? this.runner.sessionId : undefined;
-		const initialCwd = this.runner.cwd;
+		const approvalSession = this.runner.sessionId;
+		const approvalCwd = this.runner.cwd;
 		let humanApproved = false;
 		const { approvalMode, userPolicies } = resolveApprovalFromContext(
 			context ?? (approvalSettings ? { settings: approvalSettings } : undefined),
@@ -362,7 +362,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			approvalMode === "always-ask-cached"
 				? getApprovalGrants(approvalSettings?.getAgentDir(), approvalSession)
 				: undefined;
-		const restrictions = approvalRestrictions(approvalSettings, this.runner.cwd);
+		const restrictions = approvalRestrictions(approvalSettings, approvalCwd);
 		if (approvalMode === "auto-review" && restrictions) {
 			restrictions.instructionFiles = this.runner.approvalReviewer?.instructionFiles?.();
 		}
@@ -766,8 +766,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				);
 				if (veto?.block) throw new Error(veto.reason || "Final tool check refused execution");
 				if (
-					this.runner.sessionId !== session ||
-					this.runner.cwd !== initialCwd ||
+					this.runner.sessionId !== approvalSession ||
+					this.runner.cwd !== approvalCwd ||
 					generation !== approvalSettings?.approvalGeneration ||
 					snapshot !== JSON.stringify(approvalArgs(privateParams, context))
 				) {
@@ -790,7 +790,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					toolCallId,
 					toolName,
 					tier: resolved.tier,
-					cwd: initialCwd,
+					cwd: approvalCwd,
 					args: structuredClone(observableArgs),
 					masked: privateApproval,
 					details: approvalCheck.reason ?? "",

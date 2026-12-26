@@ -1249,7 +1249,7 @@ export interface ApprovalBrokerReporting {
 interface PendingReview {
 	reviewer: ApprovalReviewer;
 	request: ReviewableApproval;
-	recordRequested(): Promise<void>;
+	recordRequested(): Promise<string | undefined>;
 	escalation?: ApprovalReview & { decision: "ask" };
 }
 
@@ -1300,9 +1300,13 @@ export class ApprovalBroker {
 		if (signal?.aborted) throw new AbortError(signal);
 		const reviewer = reporting.reviewer?.();
 		const reviewable = reviewableApproval(options, reviewer);
-		let requested: Promise<void> | undefined;
-		const recordRequested = (): Promise<void> => {
-			requested ??= recordToolApprovalRequested(reporting.records(), {
+		const records = reporting.records();
+		const sessionId = records.getSessionId();
+		let requested: Promise<string | undefined> | undefined;
+		const recordRequested = (): Promise<string | undefined> => {
+			// A model review may defer both records until after a session switch.
+			if (!requested && records.getSessionId() !== sessionId) return Promise.resolve(undefined);
+			requested ??= recordToolApprovalRequested(records, {
 				approvalId: subject.approvalId,
 				toolCallId: subject.toolCallId,
 				...(subject.parentToolCallId !== undefined && { parentToolCallId: subject.parentToolCallId }),
@@ -1321,8 +1325,8 @@ export class ApprovalBroker {
 			review?: ApprovalReview,
 		): Promise<void> => {
 			const reason = rawReason === undefined ? undefined : (options.sanitizeText?.(rawReason) ?? rawReason);
-			await recordRequested();
-			await recordToolApprovalResolved(reporting.records(), {
+			const ownerSessionId = await recordRequested();
+			await recordToolApprovalResolved(records, ownerSessionId, {
 				approvalId: subject.approvalId,
 				toolCallId: subject.toolCallId,
 				toolName: subject.toolName,

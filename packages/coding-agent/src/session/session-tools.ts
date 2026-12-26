@@ -1795,7 +1795,7 @@ export class SessionTools {
 		const secrets = ctx?.toolSecrets;
 		const requestedReason = reason === undefined ? undefined : (secrets?.sanitizeText(reason) ?? reason);
 		const approvalId = crypto.randomUUID();
-		await recordToolApprovalRequested(records, {
+		const ownerSessionId = await recordToolApprovalRequested(records, {
 			approvalId,
 			toolCallId,
 			...(ctx?.parentToolCallId !== undefined && { parentToolCallId: ctx.parentToolCallId }),
@@ -1806,7 +1806,7 @@ export class SessionTools {
 		const recordResolved = async (approved: boolean, resolvedReason: string | undefined): Promise<void> => {
 			const journalReason =
 				resolvedReason === undefined ? undefined : (secrets?.sanitizeText(resolvedReason) ?? resolvedReason);
-			await recordToolApprovalResolved(records, {
+			await recordToolApprovalResolved(records, ownerSessionId, {
 				approvalId,
 				toolCallId,
 				toolName,
@@ -1825,7 +1825,6 @@ export class SessionTools {
 		if (!runner?.hasHandlers("tool_approval_requested") && !runner?.hasHandlers("tool_approval_resolved")) {
 			return recordResolved;
 		}
-		const sessionId = this.#host.sessionManager.getSessionId();
 		const report = (event: ToolApprovalRequestedEvent | ToolApprovalResolvedEvent): void => {
 			runner.emit(event).catch(error => {
 				logger.warn("Failed to emit ACP approval event", { type: event.type, toolCallId, error: String(error) });

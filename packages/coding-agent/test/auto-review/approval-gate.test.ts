@@ -177,6 +177,26 @@ const denying = (rationale = "Sends the repository to an unknown host.") => scri
 const escalating = () => scriptedModel("invalid verdict");
 
 describe("auto review approval gate", () => {
+	it("does not journal a delayed model decision in the replacement session", async () => {
+		const started = Promise.withResolvers<void>();
+		const response = Promise.withResolvers<string>();
+		const model = scriptedModel(() => {
+			started.resolve();
+			return response.promise;
+		});
+		const { run, session } = gate(model);
+		const tool = probe("probe", "exec");
+		const call = run(tool);
+		await started.promise;
+		await session.newSession();
+		response.resolve(answer());
+		await expect(call).rejects.toThrow();
+		expect(tool.ran).toEqual([]);
+		expect(
+			session.getEntries().filter(entry => entry.type === "custom" && entry.customType.startsWith("tool_approval_")),
+		).toEqual([]);
+	});
+
 	it("lets a final veto stop even an explicitly allowed rewrite before dispatch", async () => {
 		const model = allowing();
 		const revision = { command: "revised" };
