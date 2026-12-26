@@ -1596,7 +1596,15 @@ export class SessionTools {
 					onUpdate: never,
 					ctx: AgentToolContext | undefined,
 				) => {
-					const restrictions = approvalRestrictions(this.#host.settings, this.#host.sessionManager.getCwd());
+					const manager = this.#host.sessionManager;
+					const sessionId = manager.getSessionId();
+					const cwd = manager.getCwd();
+					const checkApprovalContext = () => {
+						if (sessionId !== manager.getSessionId() || cwd !== manager.getCwd()) {
+							throw new Error("Session or working directory changed while awaiting tool approval");
+						}
+					};
+					const restrictions = approvalRestrictions(this.#host.settings, cwd);
 					// A restricted call is approved per call: a remembered ACP answer never covers it.
 					let cacheable = restrictedFolderReason(target, args, restrictions) === undefined;
 					const explicitAutoApprove = this.#isExplicitAutoApproveMode();
@@ -1610,7 +1618,7 @@ export class SessionTools {
 						isRecord(args) ? { ...args } : args,
 						mode,
 						userPolicies,
-						getApprovalGrants(this.#host.settings.getAgentDir(), this.#host.sessionManager.getSessionId()),
+						getApprovalGrants(this.#host.settings.getAgentDir(), sessionId),
 						restrictions,
 						ctx,
 					);
@@ -1665,6 +1673,7 @@ export class SessionTools {
 								signal,
 							}),
 						);
+						checkApprovalContext();
 						if (interception.block) {
 							throw denyError(
 								{
@@ -1693,14 +1702,16 @@ export class SessionTools {
 						? [{ type: "content" as const, content: { type: "text" as const, text: `$ ${command}` } }]
 						: undefined;
 					let settleApproval: (approved: boolean, reason?: string) => Promise<void> = async () => {};
+					let rememberAllow = false;
 					try {
 						const outcome = await requestPermissionWithSteering(
 							this.#host,
 							signal,
 							ctx,
 							requestSignal =>
-								this.#host.waitForUser(() =>
-									bridge.requestPermission!(
+								this.#host.waitForUser(() => {
+									checkApprovalContext();
+									return bridge.requestPermission!(
 										{
 											toolCallId,
 											toolName: target.name,
@@ -1709,16 +1720,12 @@ export class SessionTools {
 											status: "pending",
 											rawInput: args,
 											...(commandContent ? { content: commandContent } : {}),
-											locations: extractPermissionLocations(
-												args,
-												this.#host.sessionManager.getCwd(),
-												permissionIntent.paths,
-											),
+											locations: extractPermissionLocations(args, cwd, permissionIntent.paths),
 										},
 										autoReview ? AUTO_REVIEW_PERMISSION_OPTIONS : PERMISSION_OPTIONS,
 										requestSignal,
-									),
-								),
+									);
+								}),
 							async () => {
 								settleApproval = await this.#announceAcpApproval(
 									toolCallId,
@@ -1727,17 +1734,18 @@ export class SessionTools {
 									acpResolved,
 									permissionIntent.title,
 									ctx,
+									checkApprovalContext,
 								);
 							},
 						);
+						checkApprovalContext();
 						if (outcome.outcome === "cancelled") throw new ToolAbortError("Permission request cancelled");
 						const selectedOption = PERMISSION_OPTIONS_BY_ID.get(outcome.optionId);
 						if (!selectedOption || (autoReview && selectedOption.kind === "allow_always")) {
 							throw new ToolError(`Tool permission response used unknown option ID: ${outcome.optionId}`);
 						}
-						if (cacheable && selectedOption.kind === "allow_always") {
-							this.#acpPermissionDecisions.set(permissionIntent.cacheKey, "allow_always");
-						} else if (cacheable && selectedOption.kind === "reject_always") {
+						rememberAllow = cacheable && selectedOption.kind === "allow_always";
+						if (cacheable && selectedOption.kind === "reject_always") {
 							this.#acpPermissionDecisions.set(permissionIntent.cacheKey, "reject_always");
 						}
 						if (selectedOption.kind === "reject_once" || selectedOption.kind === "reject_always") {
@@ -1748,6 +1756,8 @@ export class SessionTools {
 						throw error;
 					}
 					await settleApproval(true);
+					checkApprovalContext();
+					if (rememberAllow) this.#acpPermissionDecisions.set(permissionIntent.cacheKey, "allow_always");
 					return await target.execute(toolCallId, args as never, signal, onUpdate, approvedCtx);
 				};
 			},
@@ -1778,8 +1788,10 @@ export class SessionTools {
 		{ reason, source, tier }: ResolvedApproval,
 		title: string,
 		ctx: AgentToolContext | undefined,
+		checkApprovalContext: () => void,
 	): Promise<(approved: boolean, reason?: string) => Promise<void>> {
 		const records = this.#host.sessionManager;
+		const sessionId = records.getSessionId();
 		const secrets = ctx?.toolSecrets;
 		const requestedReason = reason === undefined ? undefined : (secrets?.sanitizeText(reason) ?? reason);
 		const approvalId = crypto.randomUUID();
@@ -1803,6 +1815,12 @@ export class SessionTools {
 				by: "local",
 			});
 		};
+		try {
+			checkApprovalContext();
+		} catch (error) {
+			await recordResolved(false, error instanceof Error ? error.message : String(error));
+			throw error;
+		}
 		const runner = this.#host.extensionRunner();
 		if (!runner?.hasHandlers("tool_approval_requested") && !runner?.hasHandlers("tool_approval_resolved")) {
 			return recordResolved;
