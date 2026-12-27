@@ -1969,7 +1969,19 @@ export class Settings {
 			if (!keepLastGood) this.#validateAll(this.#mergeOverParent(this.#mergeOwnLayers(layers)), this.#cwd);
 
 			const previous = this.#snapshot();
+			const projectShellSource = this.#projectShellPathSource;
+			const overlayShellSource = this.#overlayShellPathSource;
 			for (const refresh of adopted) refresh.commit();
+			// Watchers can re-read unchanged files during approval. Keep discovery metadata current,
+			// but only advance the generation for a real change, including policies masked by overrides.
+			if (
+				projectShellSource === this.#projectShellPathSource &&
+				overlayShellSource === this.#overlayShellPathSource &&
+				settled.length === 0 &&
+				settingValuesEqual(this.#ownLayers(), layers)
+			) {
+				return;
+			}
 			this.#global = layers.global;
 			this.#project = layers.project;
 			this.#configOverlay = layers.configOverlay;

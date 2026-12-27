@@ -54,6 +54,24 @@ describe("Settings layer refresh", () => {
 		});
 	});
 
+	it("keeps pending approvals across unchanged reloads but invalidates them on masked policy edits", async () => {
+		await writeConfig({ tools: { approvalMode: "always-ask" } });
+		const settings = await Settings.loadIsolated({ cwd: box.cwd, agentDir: box.agentDir });
+		const overlay = settings.overlay({ "tools.approvalMode": "always-ask" });
+		const pending = overlay.approvalGeneration;
+
+		await settings.reloadFromDisk();
+		expect(overlay.approvalGeneration).toBe(pending);
+
+		await writeConfig({ tools: { approvalMode: "yolo" } });
+		await settings.reloadFromDisk();
+		expect(overlay.approvalGeneration).not.toBe(pending);
+
+		await writeConfig({ tools: { approvalMode: "always-ask" } });
+		await settings.reloadFromDisk();
+		expect(overlay.approvalGeneration).not.toBe(pending);
+	});
+
 	it("reloads the persisted layers behind an overlay only when asked, keeping its own overrides", async () => {
 		await writeConfig({ modelRoles: { review: "mock/target" }, temperature: 0.1 });
 		const settings = await Settings.loadIsolated({ cwd: box.cwd, agentDir: box.agentDir });
