@@ -59,6 +59,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, wrapSteeringForModel } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { createEvalCustomTools, describeEvalTools } from "@oh-my-pi/pi-coding-agent/task/eval-tools";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
@@ -1755,7 +1756,7 @@ describe("ExtensionRunner", () => {
 			});
 			const context = toolContext("always-ask", { settings, toolNames: ["prompt_tool"] });
 			await expect(exec(promptTool(executed), runner, { command: "echo test" }, context)).rejects.toThrow(
-				"changed while awaiting tool approval",
+				"changed before the tool could run",
 			);
 			expect(select).not.toHaveBeenCalled();
 			expect(cancel).toHaveBeenCalledTimes(1);
@@ -1770,16 +1771,15 @@ describe("ExtensionRunner", () => {
 				await sessionManager.newSession();
 			});
 			await expect(exec(approvalTool, runner, {}, toolContext())).rejects.toThrow(
-				"changed while awaiting tool approval",
+				"changed before the tool could run",
 			);
 			expect(rec).toEqual([]);
 			expect(select).not.toHaveBeenCalled();
 			expect(sessionManager.getEntries().filter(entry => entry.type === "custom")).toEqual([]);
 		});
 
-		it("skips resolution without reopening the old journal after a direct session switch", async () => {
+		it("keeps the resolution out of the new journal after a direct session switch", async () => {
 			const manager = SessionManager.create(tempDir.path(), tempDir.join("approval-switch"));
-			const open = vi.spyOn(SessionManager, "open");
 			try {
 				const { runner } = await setup({}, { sessionManager: manager });
 				const original = manager.getSessionFile()!;
@@ -1788,20 +1788,83 @@ describe("ExtensionRunner", () => {
 					return "Approve";
 				});
 				const context = toolContext("always-ask", { sessionManager: manager });
-				await expect(exec(approvalTool, runner, {}, context)).rejects.toThrow(
-					"changed while awaiting tool approval",
-				);
+				await expect(exec(approvalTool, runner, {}, context)).rejects.toThrow("changed before the tool could run");
 				const records = async (file: string) =>
 					(await loadEntriesFromFile(file, undefined, { throwIfMissing: true })).filter(
 						entry => entry.type === "custom" && entry.customType.startsWith("tool_approval_"),
 					);
-				expect(open).not.toHaveBeenCalled();
 				expect(await records(manager.getSessionFile()!)).toEqual([]);
 				expect(await records(original)).toMatchObject([
 					{ customType: "tool_approval_requested", data: { toolCallId: "call" } },
 				]);
 			} finally {
-				open.mockRestore();
+				await manager.close();
+			}
+		});
+
+		it("journals the resolution of a request whose flush failed", async () => {
+			const { runner } = await setup();
+			selectWith(runner, async () => "Approve");
+			vi.spyOn(sessionManager, "flush").mockRejectedValueOnce(new Error("disk full"));
+			await exec(approvalTool, runner, {}, toolContext());
+			expect(sessionManager.getEntries().filter(entry => entry.type === "custom")).toMatchObject([
+				{ customType: "tool_approval_requested" },
+				{ customType: "tool_approval_resolved", data: { approved: true } },
+			]);
+		});
+
+		it("reports a discarded approval as unapproved", async () => {
+			const { runner } = await setup({ "approval-events.ts": approvalEvents });
+			selectWith(runner, async () => {
+				await sessionManager.moveTo(tempDir.path());
+				return "Approve";
+			});
+			await expect(exec(approvalTool, runner, {}, toolContext())).rejects.toThrow(
+				"changed before the tool could run",
+			);
+			const discarded = { approved: false, reason: expect.stringContaining("working directory changed") };
+			expect(rec.at(-1)).toMatchObject({ type: "tool_approval_resolved", ...discarded });
+			expect(sessionManager.getEntries().filter(entry => entry.type === "custom")).toMatchObject([
+				{ customType: "tool_approval_requested" },
+				{ customType: "tool_approval_resolved", data: discarded },
+			]);
+		});
+
+		it("keeps an approval when a write conflict moves the conversation to a new session file", async () => {
+			const dir = tempDir.join("approval-moved-off");
+			const seed = SessionManager.create(tempDir.path(), dir);
+			seed.appendMessage({ role: "user", content: "hi", timestamp: Date.now() });
+			await seed.ensureOnDisk();
+			await seed.flush();
+			const file = seed.getSessionFile()!;
+			const ownedId = seed.getSessionId();
+			await seed.close();
+			// Another live process holds the session, so the first write moves this one to a sibling.
+			const storage = new FileSessionStorage();
+			const claim = storage.claimSession.bind(storage);
+			vi.spyOn(storage, "claimSession").mockImplementation((id, target) =>
+				id === ownedId ? null : claim(id, target),
+			);
+			const manager = await SessionManager.open(file, dir, storage);
+			try {
+				const { runner } = await setup({}, { sessionManager: manager });
+				const select = vi.fn(async () => "Approve");
+				selectWith(runner, select);
+				const executed: unknown[] = [];
+				const context = toolContext("always-ask", { sessionManager: manager });
+				await exec(promptTool(executed), runner, { command: "echo test" }, context);
+				expect(manager.getSessionId()).not.toBe(ownedId);
+				expect(select).toHaveBeenCalledTimes(1);
+				expect(executed).toEqual([{ command: "echo test" }]);
+				expect(manager.getEntries().filter(entry => entry.type === "custom")).toMatchObject([
+					{ customType: "tool_approval_requested" },
+					{ customType: "tool_approval_resolved", data: { approved: true } },
+				]);
+				// A real switch afterwards is no continuation of either id.
+				const movedId = manager.getSessionId();
+				await manager.newSession();
+				expect([ownedId, movedId].map(id => manager.continuesSession(id))).toEqual([false, false]);
+			} finally {
 				await manager.close();
 			}
 		});
@@ -1821,7 +1884,7 @@ describe("ExtensionRunner", () => {
 					return options[1];
 				});
 
-				await expect(run("pending")).rejects.toThrow("changed while awaiting tool approval");
+				await expect(run("pending")).rejects.toThrow("changed before the tool could run");
 				expect(executed).toEqual([]);
 				await run("retry");
 				expect(prompts).toBe(2);
@@ -3010,8 +3073,11 @@ describe("ExtensionRunner", () => {
 			]);
 			const errors = collectErrors(runner);
 
+			// The budgets run on a clock that moves only to the next armed timer, after every delivery reached its wait.
+			vi.useFakeTimers();
 			const emittedAt = performance.now();
-			await Promise.all(
+			let settled = false;
+			const emissions = Promise.all(
 				Array.from({ length: 4 }, (_, i) =>
 					runner.emit({
 						type: "tool_execution_update",
@@ -3021,11 +3087,17 @@ describe("ExtensionRunner", () => {
 						partialResult: i,
 					}),
 				),
-			);
+			).finally(() => {
+				settled = true;
+			});
+			while (!settled) {
+				await nextTurn();
+				vi.advanceTimersToNextTimer();
+			}
+			await emissions;
 			expect(errors).toHaveLength(4);
 			// Served one after another the fourth update would start after three full budgets.
-			expect(entered).toHaveLength(4);
-			expect(Math.max(...entered) - emittedAt).toBeLessThan(2 * budgetMs);
+			expect(entered.map(at => at - emittedAt)).toEqual([0, budgetMs, budgetMs, budgetMs]);
 		});
 
 		it("stops waiting behind an extension's earlier event when the queued event's signal aborts", async () => {
