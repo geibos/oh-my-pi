@@ -140,6 +140,12 @@ The agent can edit a project's files, so an `AGENTS.md` or `CLAUDE.md` in a proj
 
 What you said is kept first. The rest is cut to the newest entries that fit, and long text loses its middle, with a marker where something is missing. Named secrets are masked before review and in the displayed or saved rationale.
 
+### Extension review policy
+
+To replace the built-in policy, set `autoReview.extension` in your own configuration to the absolute path of a trusted, already loaded extension entry file. This does not load a file or turn on Auto Review. Check `/auto-review status` for the selected path and model chain. Remove the setting to restore the built-in reviewer.
+
+The extension receives masked evidence, including conversation excerpts, and controls the policy for eligible reviews. Trust its code and dependencies as you would the host. Project settings cannot select the reviewer. A missing, suspended or invalid reviewer requires a human decision; without a UI the call is refused. Restrictions, manual prompts and the final veto still apply. Shadow observations use the same policy without granting permissions.
+
 ### Reviewer model
 
 Auto review needs no special model: any everyday chat model works. It was tuned on a small one at low effort.

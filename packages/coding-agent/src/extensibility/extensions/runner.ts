@@ -2,6 +2,7 @@
  * Extension runner - executes extensions and manages their lifecycle.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
+import { isAbsolute } from "node:path";
 import type { AcpToolApprovals } from "../../session/acp-tool-approvals";
 import {
 	type AgentMessage,
@@ -1500,6 +1501,28 @@ export class ExtensionRunner {
 		if (this.#sessionStartEvent) await this.#emitTo(added, this.#sessionStartEvent);
 	}
 
+	// A reload or resume must not reuse grants even if the module exports the same function.
+	readonly #reviewBindings = new WeakMap<Extension, NonNullable<Extension["approvalReviewer"]>>();
+
+	/** Only the exact, active file selected by the operator can supply the policy. */
+	getApprovalReviewer(path: string): Extension["approvalReviewer"] {
+		if (!isAbsolute(path)) return;
+		let owner: Extension | undefined;
+		for (const extension of this.extensions) {
+			if (extension.resolvedPath !== path) continue;
+			if (owner) return;
+			owner = extension;
+		}
+		if (!owner?.approvalReviewer) return;
+		let binding = this.#reviewBindings.get(owner);
+		if (!binding) {
+			const handler = owner.approvalReviewer;
+			binding = request => handler(request);
+			this.#reviewBindings.set(owner, binding);
+		}
+		return binding;
+	}
+
 	getExtensionPaths(): string[] {
 		return this.extensions.map(e => e.path);
 	}
@@ -1533,6 +1556,7 @@ export class ExtensionRunner {
 			if (suspend === this.#suspendedExtensions.has(extension)) continue;
 			if (suspend) {
 				this.#suspendedExtensions.add(extension);
+				this.#reviewBindings.delete(extension);
 				suspended.push(extension);
 			} else {
 				this.#suspendedExtensions.delete(extension);
@@ -1590,6 +1614,7 @@ export class ExtensionRunner {
 		for (const { path, error } of result.errors) logger.error("Failed to reload extension", { path, error });
 		this.#loadOrder = undefined;
 		this.#suspendedExtensions.clear();
+		for (const extension of previous) this.#reviewBindings.delete(extension);
 		this.extensions.length = 0;
 		beforeStart?.();
 		await this.addExtensions(result.extensions);

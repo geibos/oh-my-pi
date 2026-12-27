@@ -5,7 +5,8 @@
  */
 import { logger, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
-import type { ExtensionApprovalPrompt } from "../extensibility/extensions/types";
+import type { ExtensionApprovalPrompt, ExtensionApprovalReviewer } from "../extensibility/extensions/types";
+import { runExtensionReview } from "./extension";
 import approvedTemplate from "../prompts/auto-review/approved.md" with { type: "text" };
 import type { SessionEntry, SessionHeader } from "../session/session-entries";
 import type { ApprovalMode } from "../tools/approval";
@@ -43,8 +44,15 @@ import type {
 } from "./types";
 
 type SessionIdentity = string | SessionHeader | null;
+/** undefined uses the native policy; null means a required extension is unavailable. */
+type SelectedPolicy = ExtensionApprovalReviewer | null | undefined;
 
-function reviewDeadline(settings: Settings) {
+interface ReviewDeadline {
+	expiresAt: number;
+	timeout: AbortSignal;
+}
+
+function reviewDeadline(settings: Settings): ReviewDeadline {
 	const ms = autoReviewOperator.timeoutMs.get(settings);
 	return { expiresAt: performance.now() + ms, timeout: AbortSignal.timeout(ms) };
 }
@@ -69,6 +77,7 @@ export interface AutoReviewHost {
 	/** Masks the session's named secrets in text that leaves it: the reviewer's prompt, a rationale, a summary. */
 	redact(text: string): string;
 	readonly model: AutoReviewModel;
+	extensionReviewer?(path: string): ExtensionApprovalReviewer | undefined;
 	emit(event: AutoReviewEvent): void;
 	/** Queue `text` for the agent as the note that the user approved `denial`. */
 	tellAgent(text: string, denial: AutoReviewApprovalDetails): void;
@@ -107,6 +116,7 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 	readonly #host: AutoReviewHost;
 	readonly #listeners = new Set<() => void>();
 	#sessionId: SessionIdentity;
+	#policy: SelectedPolicy;
 	#epoch = "";
 	/** Allow and deny verdicts by action key. */
 	#cache = new Map<string, CachedVerdict>();
@@ -161,7 +171,14 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 		return this.#modelStatus;
 	}
 
+	#selectedPolicy(): SelectedPolicy {
+		const path = autoReviewOperator.extension.get(this.#host.settings);
+		return path ? (this.#host.extensionReviewer?.(path) ?? null) : undefined;
+	}
+
 	reviewerStatus(): AutoReviewModelStatus {
+		if (this.#selectedPolicy() === null)
+			return { kind: "unavailable", reason: "selected review extension is not active" };
 		return this.#host.model.status();
 	}
 
@@ -210,7 +227,7 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 	 * model changed, and at session start. `undefined` outside auto review, where no review runs.
 	 */
 	refreshModelStatus(): AutoReviewModelStatus | undefined {
-		const status = this.#host.approvalMode() === "auto-review" ? this.#host.model.status() : undefined;
+		const status = this.#host.approvalMode() === "auto-review" ? this.reviewerStatus() : undefined;
 		this.#modelStatus = status;
 		this.#changed();
 		return status;
@@ -289,7 +306,7 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 		const status = this.#host.model.status();
 		const timeout = reviewDeadline(this.#host.settings);
 		const input = buildAutoReviewInput(this.#sources(status), action);
-		const judgment = await this.#consult(input.context, status, timeout, signal);
+		const judgment = await this.#consult(input.context, status, timeout, this.#selectedPolicy(), signal);
 		return {
 			...judgment,
 			rationale: autoReviewRationale(this.#host.redact(judgment.rationale)),
@@ -305,7 +322,9 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 
 	async #prepare(action: AutoReviewAction, signal?: AbortSignal): Promise<() => ReviewResult> {
 		signal?.throwIfAborted();
-		const sessionId = this.#host.sessionId();
+		this.#followSession();
+		const sessionId = this.#sessionId;
+		const policy = this.#policy;
 		const { toolCallId, toolName } = action;
 		// Pending activity brackets the model call. Only the winning answer changes review state.
 		this.#pending++;
@@ -321,7 +340,7 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 		this.#changed();
 		let prepared: PreparedVerdict | undefined;
 		try {
-			if (!this.#host.delegation()?.detached) prepared = await this.#judge(action, sessionId, signal);
+			if (!this.#host.delegation()?.detached) prepared = await this.#judge(action, sessionId, policy, signal);
 		} catch (error) {
 			signal?.throwIfAborted();
 			logger.warn("auto review failed", { error: String(error) });
@@ -332,7 +351,7 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 			if (result) return result;
 			signal?.throwIfAborted();
 			try {
-				result = this.#commit(action, sessionId, prepared);
+				result = this.#commit(action, sessionId, policy, prepared);
 			} catch (error) {
 				logger.warn("auto review commit failed", { error: String(error) });
 				result = this.#failure();
@@ -342,15 +361,20 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 		};
 	}
 
-	async #judge(action: AutoReviewAction, sessionId: SessionIdentity, signal?: AbortSignal): Promise<PreparedVerdict> {
-		const status = this.#host.model.status();
+	async #judge(
+		action: AutoReviewAction,
+		sessionId: SessionIdentity,
+		policy: SelectedPolicy,
+		signal?: AbortSignal,
+	): Promise<PreparedVerdict> {
+		const status = this.reviewerStatus();
 		const started = performance.now();
 		const timeout = reviewDeadline(this.#host.settings);
 		for (;;) {
 			const input = buildAutoReviewInput(this.#sources(status), action);
 			const settled = this.#settled(input, action);
 			if (settled) return { ...settled, status };
-			const judgment = await this.#consult(input.context, status, timeout, signal);
+			const judgment = await this.#consult(input.context, status, timeout, policy, signal);
 			const verdict: AutoReviewVerdict = {
 				...judgment,
 				rationale: autoReviewRationale(this.#host.redact(judgment.rationale)),
@@ -404,9 +428,15 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 		return { verdict, report: { decision: "ask", via: "failure", reason: verdict.rationale } };
 	}
 
-	#commit(action: AutoReviewAction, sessionId: SessionIdentity, prepared: PreparedVerdict | undefined): ReviewResult {
+	#commit(
+		action: AutoReviewAction,
+		sessionId: SessionIdentity,
+		policy: SelectedPolicy,
+		prepared: PreparedVerdict | undefined,
+	): ReviewResult {
 		if (
 			sessionId !== this.#host.sessionId() ||
+			policy !== this.#selectedPolicy() ||
 			this.#host.approvalMode() !== this.mode ||
 			this.#host.delegation()?.detached
 		) {
@@ -470,21 +500,38 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 	async #consult(
 		context: string,
 		status: AutoReviewModelStatus,
-		{ timeout, expiresAt }: ReturnType<typeof reviewDeadline>,
+		{ timeout, expiresAt }: ReviewDeadline,
+		policy: SelectedPolicy,
 		signal?: AbortSignal,
 	): Promise<AutoReviewJudgment> {
 		const { model, settings } = this.#host;
 		if (status.kind === "unavailable") return autoReviewFailure({ kind: "no-model", reason: status.reason });
+		if (policy === null) return autoReviewFailure({ kind: "invalid" });
 		const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
 		try {
+			if (policy) {
+				const session = this.#host.sessionId();
+				return await untilAborted(deadline, () =>
+					runExtensionReview(
+						policy,
+						model,
+						status.chain ?? [status.model],
+						context,
+						deadline,
+						expiresAt,
+						() => session === this.#host.sessionId() && policy === this.#selectedPolicy(),
+					),
+				);
+			}
 			// Raced against the deadline too, so a model that ignores its signal cannot hold the call.
 			return await untilAborted(deadline, () => runAutoReview(model, context, deadline, expiresAt));
 		} catch (error) {
 			if (signal?.aborted) throw error;
-			if (timeout.aborted) {
+			if (timeout.aborted || performance.now() >= expiresAt) {
 				const seconds = Math.round(autoReviewOperator.timeoutMs.get(settings) / 1000);
 				return autoReviewFailure({ kind: "timeout", seconds }, status.model);
 			}
+			if (policy) return autoReviewFailure({ kind: "invalid" }, status.model);
 			const reason = error instanceof Error ? error.message : String(error);
 			logger.warn("auto review failed", { error: reason });
 			return autoReviewFailure({ kind: "model-error", reason }, status.model);
@@ -551,8 +598,10 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 	/** A host that switched sessions (`/new`, resume) starts the new one with nothing carried over. */
 	#followSession(): void {
 		const sessionId = this.#host.sessionId();
-		if (sessionId === this.#sessionId) return;
+		const policy = this.#selectedPolicy();
+		if (sessionId === this.#sessionId && policy === this.#policy) return;
 		this.#sessionId = sessionId;
+		this.#policy = policy;
 		this.#epoch = "";
 		this.#cache.clear();
 		this.#approved.clear();

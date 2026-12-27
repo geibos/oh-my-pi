@@ -1,4 +1,5 @@
 import { formatDuration } from "@oh-my-pi/pi-utils";
+import { autoReviewOperator } from "../../auto-review/settings";
 import type { AutoReviewDenial } from "../../auto-review/types";
 import { sanitizeDisplayLine } from "../../extensibility/inventory/display-text";
 import type { AgentSession } from "../../session/agent-session";
@@ -111,6 +112,8 @@ export function autoReviewStatusText(session: AutoReviewSession): string {
 		on ? "Auto review: on" : `Auto review: off (approval mode ${session.approvalMode})`,
 		reviewerLine(session, status),
 	];
+	const extension = autoReviewOperator.extension.get(session.settings);
+	if (extension) lines.push(`Review policy: ${sanitizeDisplayLine(extension)}`);
 	if (status.kind === "ok" && status.chain) {
 		lines.push(`Chain: ${status.chain.map(name => sanitizeDisplayLine(name)).join(" → ")}`);
 		const last = status.lastFallback ? ` · last: ${sanitizeDisplayLine(status.lastFallback)}` : "";

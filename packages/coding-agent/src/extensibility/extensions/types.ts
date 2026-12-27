@@ -118,6 +118,7 @@ import type { CustomMessagePayload } from "../../session/messages";
 import type { ReadonlySessionManager, SessionManager } from "../../session/session-manager";
 import type { BashToolInput, GlobToolInput, GrepToolInput, ReadToolInput, WriteToolInput } from "../../tools";
 import type { TodoOperation, TodoPhase } from "../../tools/details/todo";
+import type { AutoReviewRisk, AutoReviewAuthorization } from "../../auto-review/types";
 import type { ApprovalMode, ResolvedApproval } from "../../tools/approval";
 import type { ApprovalCall, ApprovalReview } from "../../tools/approval-review";
 import type { FileDeleteFallbackHandler, FileWriteFallbackHandler } from "../../tools/file-write-fallback";
@@ -1905,6 +1906,29 @@ export interface AgentViewChangedEvent {
 	sessionId: string;
 }
 
+/** A single masked, post-rewrite review. `complete` is scoped to this request and its approved routes. */
+export interface ExtensionReviewRequest {
+	readonly context: string;
+	readonly routes: readonly string[];
+	readonly signal: AbortSignal;
+	/** Monotonic deadline in the host's performance.now() clock. */
+	readonly expiresAt: number;
+	complete(route: string, system: string, signal: AbortSignal): Promise<string>;
+}
+
+export type ExtensionReviewResult =
+	| {
+			outcome: "allow" | "deny" | "ask";
+			source: "model";
+			model: string;
+			rationale: string;
+			risk: AutoReviewRisk;
+			authorization?: AutoReviewAuthorization;
+	  }
+	| { outcome: "ask"; source: "timeout" | "failure"; rationale: string };
+
+export type ExtensionApprovalReviewer = (request: ExtensionReviewRequest) => Promise<ExtensionReviewResult>;
+
 /** Aggregate-safe result for an opt-in non-enforcing comparison. Never carries model text. */
 export interface ToolShadowEvent {
 	type: "tool_shadow";
@@ -2421,6 +2445,9 @@ export interface ExtensionAPI {
 	 * same load-time and process-wide notes above apply.
 	 */
 	registerFileDeleteFallback(handler: FileDeleteFallbackHandler): void;
+
+	/** Offer one review policy at load time. Only the operator's `autoReview.extension` selects it. */
+	registerApprovalReviewer(handler: ExtensionApprovalReviewer): void;
 
 	// =========================================================================
 	// Command, Shortcut, Flag Registration
@@ -2979,6 +3006,7 @@ export interface Extension {
 	composerShapes: Map<string, ComposerShape>;
 	/** Backends registered with `registerTodoBackend`, by id; absent until the first one. */
 	todoBackends?: Map<string, TodoBackendDefinition>;
+	approvalReviewer?: ExtensionApprovalReviewer;
 	commands: Map<string, RegisteredCommand>;
 	flags: Map<string, ExtensionFlag>;
 	shortcuts: Map<KeyId, ExtensionShortcut>;

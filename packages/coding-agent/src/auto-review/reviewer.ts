@@ -34,6 +34,13 @@ interface ReviewBudget {
 export interface AutoReviewModel {
 	/** The model a review would run on now, or why none can. */
 	status(): AutoReviewModelStatus;
+	/** One route only. An extension handles the fallback and timing policy. */
+	completeRoute?(
+		route: string,
+		request: AutoReviewCompletionRequest,
+		signal: AbortSignal,
+		switched: boolean,
+	): Promise<AutoReviewCompletion>;
 	/** @throws when no model answers, or with the signal's reason when it aborts. */
 	complete(
 		request: AutoReviewCompletionRequest,

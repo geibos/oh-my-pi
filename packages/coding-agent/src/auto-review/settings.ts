@@ -28,6 +28,22 @@ function validatePositiveInteger(id: string, max = Number.POSITIVE_INFINITY): (r
 /** How many of the current turn's latest reviews `autoReview.maxRecentDenials` counts denials in. */
 export const AUTO_REVIEW_DENIAL_WINDOW = 50;
 
+export const cfgAutoReviewExtension = register({
+	id: "autoReview.extension",
+	type: "string",
+	default: "",
+	validate: raw => {
+		if (raw !== undefined && typeof raw !== "string") throw new Error("autoReview.extension must be a string");
+	},
+	ui: {
+		tab: "interaction",
+		group: "Approvals",
+		label: "Auto Review Extension",
+		description: "Absolute path of the loaded extension that reviews calls. Empty uses the built-in reviewer.",
+		condition: "autoReviewRulesNotProject",
+	},
+});
+
 export const cfgAutoReviewAppendDefaultModel = register({
 	id: "autoReview.appendDefaultModel",
 	type: "boolean",
@@ -152,6 +168,7 @@ export const cfgAutoReviewBlock = register({
 
 /** The reviewer's configuration as the operator set it; project layers are ignored. */
 export const autoReviewOperator = {
+	extension: operatorValue(cfgAutoReviewExtension),
 	timeoutMs: operatorValue(cfgAutoReviewTimeoutMs),
 	maxConsecutiveDenials: operatorValue(cfgAutoReviewMaxConsecutiveDenials),
 	maxRecentDenials: operatorValue(cfgAutoReviewMaxRecentDenials),

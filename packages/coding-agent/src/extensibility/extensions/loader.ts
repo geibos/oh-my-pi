@@ -48,6 +48,7 @@ import type {
 	AssistantThinkingRenderer,
 	Extension,
 	ExtensionAPI,
+	ExtensionApprovalReviewer,
 	ExtensionContext,
 	ExtensionFactory,
 	ExtensionRuntime as IExtensionRuntime,
@@ -430,6 +431,12 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 			throw new Error(`Cannot replace built-in composer shape "${id}"`);
 		}
 		this.extension.composerShapes.set(id, shape);
+	}
+
+	registerApprovalReviewer(handler: ExtensionApprovalReviewer): void {
+		if (typeof handler !== "function") throw new TypeError("An approval reviewer must be a function");
+		if (this.extension.approvalReviewer) throw new Error("An extension may register only one approval reviewer");
+		this.extension.approvalReviewer = handler;
 	}
 
 	registerTodoBackend(definition: TodoBackendDefinition): void {

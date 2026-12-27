@@ -4,6 +4,7 @@
 
 ### Added
 
+- `autoReview.extension` lets the operator select a loaded extension to review calls instead of the built-in policy. If it cannot answer, a person must decide.
 - Auto review reserves time for fallback models when a reviewer stalls, without extending the overall timeout.
 - `/auto-review status` shows the active fallback chain and switch count. Use `retry.fallbackChains.autoReview` to choose backups and `autoReview.appendDefaultModel` to include the default chat model last.
 - Extensions can check `pi.supportsFinalToolCall` before registering a final veto and read the effective mode with `ctx.getApprovalMode()`. Update the compatible host and omp-auto extension together.

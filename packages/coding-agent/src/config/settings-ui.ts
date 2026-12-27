@@ -18,7 +18,12 @@ import { cfgAdvisorEnabled } from "../advisor/settings";
 import { cfgContextFilesExtra } from "../session/context-settings";
 import { cfgTaskPerCallModelAllow } from "../task/settings";
 import { cfgToolsRestrictedFolders } from "../tools/settings";
-import { cfgAutoReviewAllow, cfgAutoReviewBlock, cfgAutoReviewEnvironment } from "../auto-review/settings";
+import {
+	cfgAutoReviewAllow,
+	cfgAutoReviewBlock,
+	cfgAutoReviewEnvironment,
+	cfgAutoReviewExtension,
+} from "../auto-review/settings";
 import { cfgAuthUnpausedProviders } from "./model-settings";
 import { cfgSpotlightExperimentEnabled } from "../spotlight/settings";
 import { cfgLspLocalBinaries, cfgLspProjectConfig, cfgLspWorkspaceDiagnostics } from "../lsp/settings";
@@ -51,7 +56,7 @@ const CONDITIONS: Record<string, () => boolean> = {
 	contextFilesExtraNotProject: whenSettings(s => cfgContextFilesExtra.provenance(s) !== "project"),
 	restrictedFoldersNotProject: whenSettings(s => cfgToolsRestrictedFolders.provenance(s) !== "project"),
 	autoReviewRulesNotProject: whenSettings(s =>
-		[cfgAutoReviewEnvironment, cfgAutoReviewAllow, cfgAutoReviewBlock].every(
+		[cfgAutoReviewEnvironment, cfgAutoReviewAllow, cfgAutoReviewBlock, cfgAutoReviewExtension].every(
 			rule => rule.provenance(s) !== "project",
 		),
 	),

@@ -34,6 +34,7 @@ import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
 import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
 import type { InterceptionResult } from "../../tools/bash-interceptor";
+import { autoReviewOperator } from "../../auto-review/settings";
 import { checkToolInterception, formatInterceptionDenyReason } from "../../tools/tool-interceptor";
 import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "../../tools/settings";
 import { applyToolCallResult, normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
@@ -349,13 +350,18 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// newly prompt-gated command and have it run unapproved.
 		const approvalSettings = context?.settings ?? this.runner.sessionSettings;
 		const hasFinalGate = this.runner.hasHandlers("tool_call_final");
-		const generation = hasFinalGate ? approvalSettings?.approvalGeneration : undefined;
 		const approvalSession = this.runner.sessionId;
 		const approvalCwd = this.runner.cwd;
 		let humanApproved = false;
 		const { approvalMode, userPolicies } = resolveApprovalFromContext(
 			context ?? (approvalSettings ? { settings: approvalSettings } : undefined),
 		);
+		// An unavailable policy must still reach the broker, not turn a write into an automatic allow.
+		const policyPath =
+			approvalMode === "auto-review" && approvalSettings && autoReviewOperator.extension.get(approvalSettings);
+		const policy = policyPath && this.runner.getApprovalReviewer(policyPath);
+		const guardReview = hasFinalGate || !!policyPath;
+		const generation = guardReview ? approvalSettings?.approvalGeneration : undefined;
 		// `always-ask-cached` grants for this conversation, shared by the pre-check, the full gate,
 		// and the record after an approval.
 		const approvalGrants =
@@ -461,7 +467,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// makes `Bun.deepEquals` return `false` even when no extension rewrote the input.
 		const privateParams =
 			effectiveParams === params && !emitsLocalToolCall ? originalPrivateParams : prepare(effectiveParams);
-		const snapshot = hasFinalGate ? JSON.stringify(approvalArgs(privateParams, context)) : undefined;
+		const snapshot = guardReview ? JSON.stringify(approvalArgs(privateParams, context)) : undefined;
 		const displayedArgs = approvalArgs(effectiveParams, context);
 		const observableArgs =
 			secrets && typeof displayedArgs === "object" && displayedArgs !== null
@@ -487,7 +493,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			context,
 		);
 		// Writes and scoped file reads can contradict the user's instructions even inside the workspace.
-		if (hasFinalGate && approvalMode === "auto-review" && resolved.source === "mode" && resolved.policy === "allow") {
+		if (guardReview && approvalMode === "auto-review" && resolved.source === "mode" && resolved.policy === "allow") {
 			if (
 				resolved.tier === "write" ||
 				(resolved.tier === "read" &&
@@ -638,7 +644,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 								safetyChecks,
 							},
 							answerable:
-								!(hasFinalGate && approvalMode === "auto-review") &&
+								!(guardReview && approvalMode === "auto-review") &&
 								extensionAnswerable(resolved, { hasUI, safetyChecks }),
 							resolved,
 							call: {
@@ -746,29 +752,32 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			}
 		}
 
-		if (hasFinalGate) {
+		if (guardReview) {
 			try {
-				const veto = await this.runner.emitToolCall(
-					{
-						type: "tool_call_final",
-						toolName,
-						toolCallId,
-						parentToolCallId: context?.parentToolCallId,
-						input: normalizeToolEventInput(
+				const veto =
+					hasFinalGate &&
+					(await this.runner.emitToolCall(
+						{
+							type: "tool_call_final",
 							toolName,
-							resolveToolEventInput(this.tool, this.#observableArgs(effectiveParams, context)),
-						),
-						approvalMode,
-						humanApproved,
-						masked: privateApproval,
-					},
-					signal,
-					this.#agent,
-				);
-				if (veto?.block) throw new Error(veto.reason || "Final tool check refused execution");
+							toolCallId,
+							parentToolCallId: context?.parentToolCallId,
+							input: normalizeToolEventInput(
+								toolName,
+								resolveToolEventInput(this.tool, this.#observableArgs(effectiveParams, context)),
+							),
+							approvalMode,
+							humanApproved,
+							masked: privateApproval,
+						},
+						signal,
+						this.#agent,
+					));
+				if (veto && veto.block) throw new Error(veto.reason || "Final tool check refused execution");
 				if (
 					!this.runner.continuesSession(approvalSession) ||
 					this.runner.cwd !== approvalCwd ||
+					(policyPath && policy !== this.runner.getApprovalReviewer(policyPath)) ||
 					generation !== approvalSettings?.approvalGeneration ||
 					snapshot !== JSON.stringify(approvalArgs(privateParams, context))
 				) {

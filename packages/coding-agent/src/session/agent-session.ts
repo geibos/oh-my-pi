@@ -153,6 +153,7 @@ import type { AdvisorConfig } from "../advisor/advisor-config-types";
 import type { AutoReviewDelegation } from "../auto-review/context";
 import { AutoReviewController } from "../auto-review/controller";
 import { createAutoReviewModel } from "../auto-review/model";
+import { cfgAutoReviewExtension } from "../auto-review/settings";
 import {
 	AUTO_REVIEW_APPROVAL_MESSAGE_TYPE,
 	type AutoReviewApprovalDetails,
@@ -3633,6 +3634,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			instructionFiles: () => this.#evalToolSession?.contextFiles ?? [],
 			subagent: () => this.#agentKind === "sub",
 			delegation: () => config.autoReviewDelegation,
+			extensionReviewer: path => this.#extensionRunner?.getApprovalReviewer(path),
 			operatorInstructions: () =>
 				this.#agentKind === "main" ? this.systemPromptSources?.operatorInstructions : undefined,
 			redact: text => this.#providerBoundary.obfuscateText(text) ?? text,
@@ -3661,6 +3663,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The badge and `/auto-review status` name the reviewer model: re-read it whenever what picks it changes.
 		const refreshReviewer = () => void this.#autoReview.refreshModelStatus();
 		this.addDisposer(cfgToolsApprovalMode.listen(this.settings, refreshReviewer));
+		this.addDisposer(cfgAutoReviewExtension.listen(this.settings, refreshReviewer));
+		const stopReviewerRefresh = this.#extensionRunner?.onSuspensionChange?.(refreshReviewer);
+		if (stopReviewerRefresh) this.addDisposer(stopReviewerRefresh);
 		this.addDisposer(cfgModelRoles.listen(this.settings, refreshReviewer));
 		this.addDisposer(
 			this.subscribe(event => {

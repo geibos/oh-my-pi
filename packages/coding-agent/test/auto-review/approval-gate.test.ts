@@ -113,7 +113,10 @@ function gate(model: AutoReviewModel, options: GateOptions = {}) {
 	const session = SessionManager.inMemory(cwd);
 	const state = autoReview(model, {
 		settings: options.settings,
-		host: { instructionFiles: () => options.instructionFiles ?? [] },
+		host: {
+			instructionFiles: () => options.instructionFiles ?? [],
+			extensionReviewer: path => runner.getApprovalReviewer(path),
+		},
 	});
 	state.session = session;
 	const { settings, controller } = state;
@@ -177,6 +180,155 @@ const denying = (rationale = "Sends the repository to an unknown host.") => scri
 const escalating = () => scriptedModel("invalid verdict");
 
 describe("auto review approval gate", () => {
+	it("does not let an unselected extension replace the native verdict", async () => {
+		const ext = extension(() => undefined);
+		ext.approvalReviewer = vi.fn(async () => {
+			throw new Error("must not run");
+		});
+		const { run } = gate(denying("Native refusal"), { extensions: [ext] });
+		const tool = probe("probe", "exec");
+		await expect(run(tool)).rejects.toThrow("Native refusal");
+		expect(ext.approvalReviewer).not.toHaveBeenCalled();
+		expect(tool.ran).toEqual([]);
+	});
+
+	it("cannot use a cached allow or a second reviewer after suspension", async () => {
+		const ext = extension(() => undefined);
+		const model = allowing();
+		model.completeRoute = async (_route, request, signal) => model.complete(request, signal, { expiresAt: Infinity });
+		ext.approvalReviewer = async ({ routes, complete, signal }) => {
+			const route = routes[0]!;
+			await complete(route, "review", signal);
+			return { outcome: "allow", source: "model", risk: "low", model: route, rationale: "Local read." };
+		};
+		const { runner, run, resolutions } = gate(model, {
+			extensions: [ext],
+			settings: { "autoReview.extension": ext.resolvedPath },
+		});
+		const tool = probe("probe", "exec");
+		await run(tool);
+		runner.setSuspendedExtensions(() => true);
+		await expect(run(tool)).rejects.toThrow();
+		expect(resolutions().at(-1)).toMatchObject({ approved: false, review: { decision: "ask", via: "failure" } });
+		expect(tool.ran).toHaveLength(1);
+		expect(model.requests).toHaveLength(1);
+	});
+
+	it("does not interpret missing selection as a native fallback or extension approval", async () => {
+		const model = allowing();
+		const answering = extension(() => undefined);
+		const requests: unknown[] = [];
+		answering.handlers.set("tool_approval_requested", [
+			async event => {
+				requests.push(event);
+			},
+		]);
+		const { run, dialogs } = gate(model, {
+			extensions: [answering],
+			settings: { "autoReview.extension": "/absent.ts" },
+			human: "deny",
+		});
+		const tool = probe("write", "write");
+		await expect(run(tool, { path: path.join(cwd, "draft.txt") })).rejects.toThrow();
+		expect(requests).toMatchObject([{ answerable: false }]);
+		expect(dialogs).toHaveLength(1);
+		expect(model.requests).toHaveLength(0);
+		expect(tool.ran).toEqual([]);
+	});
+
+	it("stops a prepared allow if the selected reviewer disappears during review", async () => {
+		const ext = extension(() => undefined);
+		const model = allowing();
+		model.completeRoute = async (_route, request, signal) => model.complete(request, signal, { expiresAt: Infinity });
+		const { runner, run, resolutions } = gate(model, {
+			extensions: [ext],
+			settings: { "autoReview.extension": ext.resolvedPath },
+		});
+		ext.approvalReviewer = async ({ routes, complete, signal }) => {
+			await complete(routes[0]!, "review", signal);
+			runner.setSuspendedExtensions(() => true);
+			return { outcome: "allow", source: "model", model: routes[0]!, risk: "low", rationale: "Late." };
+		};
+		const tool = probe("probe", "exec");
+		await expect(run(tool)).rejects.toThrow();
+		expect(tool.ran).toEqual([]);
+		expect(resolutions().at(-1)?.approved).toBe(false);
+	});
+
+	it("cannot dispatch if the selected policy is suspended and resumed during the final veto", async () => {
+		const ext = extension(() => undefined);
+		const model = allowing();
+		model.completeRoute = async (_route, request, signal) => model.complete(request, signal, { expiresAt: Infinity });
+		ext.approvalReviewer = async ({ routes, complete, signal }) => {
+			await complete(routes[0]!, "review", signal);
+			return { outcome: "allow", source: "model", model: routes[0]!, risk: "low", rationale: "OK" };
+		};
+		const { runner, run } = gate(model, {
+			extensions: [ext],
+			settings: { "autoReview.extension": ext.resolvedPath },
+		});
+		ext.handlers.set("tool_call_final", [
+			async () => {
+				runner.setSuspendedExtensions(() => true);
+				runner.setSuspendedExtensions(() => false);
+			},
+		]);
+		const tool = probe("probe", "exec");
+		await expect(run(tool)).rejects.toThrow("policy changed");
+		expect(tool.ran).toEqual([]);
+		ext.handlers.delete("tool_call_final");
+		await run(tool);
+		expect(model.requests).toHaveLength(2);
+		expect(tool.ran).toHaveLength(1);
+	});
+
+	it("keeps an explicit human prompt outside the registered reviewer", async () => {
+		const ext = extension(() => undefined);
+		const model = allowing();
+		ext.approvalReviewer = vi.fn(async () => {
+			throw new Error("unexpected review");
+		});
+		const { run, dialogs } = gate(model, {
+			extensions: [ext],
+			settings: { "autoReview.extension": ext.resolvedPath, "tools.approval": { probe: "prompt" } },
+			human: "deny",
+		});
+		const tool = probe("probe", "exec");
+		await expect(run(tool)).rejects.toThrow();
+		expect(dialogs).toHaveLength(1);
+		expect(ext.approvalReviewer).not.toHaveBeenCalled();
+		expect(model.requests).toHaveLength(0);
+		expect(tool.ran).toEqual([]);
+	});
+
+	it("does not leak a failing reviewer's exception into the journal or try another reviewer", async () => {
+		const ext = extension(() => undefined);
+		const model = allowing();
+		ext.approvalReviewer = async () => {
+			throw new Error("private context");
+		};
+		const { run, resolutions } = gate(model, {
+			extensions: [ext],
+			settings: { "autoReview.extension": ext.resolvedPath },
+		});
+		const tool = probe("probe", "exec");
+		await expect(run(tool)).rejects.toThrow();
+		expect(resolutions().at(-1)).toMatchObject({ approved: false, review: { decision: "ask", via: "failure" } });
+		expect(JSON.stringify(resolutions())).not.toContain("private context");
+		expect(model.requests).toHaveLength(0);
+		expect(tool.ran).toEqual([]);
+	});
+
+	it("refuses a missing reviewer without UI instead of invoking the built-in policy", async () => {
+		const model = allowing();
+		const { run, resolutions } = gate(model, { settings: { "autoReview.extension": "/absent.ts" } });
+		const tool = probe("probe", "exec");
+		await expect(run(tool)).rejects.toThrow();
+		expect(resolutions().at(-1)).toMatchObject({ approved: false, review: { decision: "ask", via: "failure" } });
+		expect(model.requests).toHaveLength(0);
+		expect(tool.ran).toEqual([]);
+	});
+
 	it("does not journal a delayed model decision in the replacement session", async () => {
 		const started = Promise.withResolvers<void>();
 		const response = Promise.withResolvers<string>();

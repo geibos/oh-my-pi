@@ -90,7 +90,12 @@ export function createAutoReviewModel(deps: AutoReviewModelDeps): AutoReviewMode
 		switches = 0;
 		lastFallback = undefined;
 	};
+	const checkSession = (sessionId: string | undefined, signal: AbortSignal) => {
+		signal.throwIfAborted();
+		if (sessionId !== deps.sessionId()) throw new AIError.AbortError("review session changed");
+	};
 	const completeOn = async (
+		sessionId: string | undefined,
 		candidate: RoleChainCandidate,
 		request: AutoReviewCompletionRequest,
 		signal: AbortSignal,
@@ -103,7 +108,6 @@ export function createAutoReviewModel(deps: AutoReviewModelDeps): AutoReviewMode
 		) {
 			throw new Error("Reviewer request overrides are not supported");
 		}
-		const sessionId = deps.sessionId();
 		// The prompt carries the user's messages and instruction files: bill it, but keep it out of the journal.
 		const journal = journalCompletion(deps.usageLedger(), {
 			purpose: "autoReview",
@@ -111,8 +115,9 @@ export function createAutoReviewModel(deps: AutoReviewModelDeps): AutoReviewMode
 			usageOnly: true,
 		});
 		const response = await retryTransientCompletion(
-			() =>
-				completeSimple(
+			() => {
+				checkSession(sessionId, signal);
+				return completeSimple(
 					model,
 					{
 						systemPrompt: [request.system],
@@ -128,12 +133,14 @@ export function createAutoReviewModel(deps: AutoReviewModelDeps): AutoReviewMode
 						// Reviews keep no provider state, so a websocket would be opened for each one and never reused.
 						preferWebsockets: false,
 					},
-				),
+				);
+			},
 			{ signal, provider: model.provider, baseUrl: model.baseUrl, onAttempt: message => journal?.(message) },
 		);
 		if (response.stopReason === "aborted" || signal.aborted) {
 			throw signal.reason instanceof Error ? signal.reason : new AIError.AbortError("auto review aborted");
 		}
+		checkSession(sessionId, signal);
 		if (response.stopReason === "error") {
 			throw new AIError.ProviderResponseError(response.errorMessage ?? "unknown error", {
 				provider: model.provider,
@@ -147,6 +154,26 @@ export function createAutoReviewModel(deps: AutoReviewModelDeps): AutoReviewMode
 		)
 			throw new Error("Reviewer response was incomplete or came from an unexpected model");
 		return { text: replyText(response), model: formatModelString(model) };
+	};
+
+	const attemptOn = (
+		sessionId: string | undefined,
+		candidate: RoleChainCandidate,
+		request: AutoReviewCompletionRequest,
+		signal: AbortSignal,
+		switched: boolean,
+	): Promise<AutoReviewCompletion> => {
+		checkSession(sessionId, signal);
+		if (switched) {
+			switches++;
+			lastFallback = formatModelStringWithRouting(candidate.model);
+		}
+		return untilAborted(signal, async () => {
+			const key = await deps.registry.getApiKey(candidate.model, sessionId, { signal });
+			checkSession(sessionId, signal);
+			if (!key) throw new Error(`no credential for ${formatModelString(candidate.model)}`);
+			return completeOn(sessionId, candidate, request, signal);
+		});
 	};
 
 	return {
@@ -177,6 +204,16 @@ export function createAutoReviewModel(deps: AutoReviewModelDeps): AutoReviewMode
 				: autoReviewNote({ kind: "status-no-model" });
 			return { kind: "unavailable", reason };
 		},
+		async completeRoute(route, request, signal, switched) {
+			signal.throwIfAborted();
+			followSession();
+			const session = owner;
+			const candidate = reviewerCandidates(deps).find(({ model }) => formatModelStringWithRouting(model) === route);
+			if (!candidate || !deps.registry.hasConfiguredAuth(candidate.model)) {
+				throw new Error("requested reviewer model is unavailable");
+			}
+			return attemptOn(session, candidate, request, signal, switched);
+		},
 		async complete(request, signal, budget) {
 			followSession();
 			const session = owner;
@@ -186,12 +223,6 @@ export function createAutoReviewModel(deps: AutoReviewModelDeps): AutoReviewMode
 					!budget.failedRoutes?.has(formatModelStringWithRouting(model)) && deps.registry.hasConfiguredAuth(model),
 			);
 			for (const [index, candidate] of candidates.entries()) {
-				signal.throwIfAborted();
-				if (session !== deps.sessionId()) throw new AIError.AbortError("review session changed");
-				if (index > 0) {
-					switches++;
-					lastFallback = formatModelStringWithRouting(candidate.model);
-				}
 				const remaining = candidates.length - index;
 				const share = Math.max(1, Math.floor((budget.expiresAt - performance.now()) / remaining));
 				const attempt =
@@ -199,14 +230,9 @@ export function createAutoReviewModel(deps: AutoReviewModelDeps): AutoReviewMode
 						? signal
 						: AbortSignal.any([signal, AbortSignal.timeout(share)]);
 				try {
-					return await untilAborted(attempt, async () => {
-						const key = await deps.registry.getApiKey(candidate.model, deps.sessionId(), { signal: attempt });
-						attempt.throwIfAborted();
-						if (!key) throw new Error(`no credential for ${formatModelString(candidate.model)}`);
-						return completeOn(candidate, request, attempt);
-					});
+					return await attemptOn(session, candidate, request, attempt, index > 0);
 				} catch (error) {
-					signal.throwIfAborted();
+					checkSession(session, signal);
 					(budget.failedRoutes ??= new Set()).add(formatModelStringWithRouting(candidate.model));
 					failure = error;
 				}

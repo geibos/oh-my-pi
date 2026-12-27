@@ -1,6 +1,7 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { autoReviewOperator } from "@oh-my-pi/pi-coding-agent/auto-review/settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CodingAgentSpeculativeExecutionHost } from "@oh-my-pi/pi-coding-agent/speculation/host";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -22,6 +23,16 @@ describe("operator and project approval settings", () => {
 		await writeYaml(path.join(getProjectAgentDir(box.cwd), "config.yml"), project);
 		return Settings.init({ cwd: box.cwd, agentDir: box.agentDir });
 	}
+
+	it("rejects a malformed reviewer selection instead of defaulting to native approval", async () => {
+		await expect(layered({ autoReview: { extension: ["/bad.ts"] } }, {})).rejects.toThrow("autoReview.extension");
+	});
+
+	it.each(["", "/home/operator/review.ts"])("keeps the operator's reviewer selection %s", async selected => {
+		const project = { autoReview: { extension: "/project/other.ts" } };
+		const operator = selected ? { autoReview: { extension: selected } } : {};
+		expect(autoReviewOperator.extension.get(await layered(operator, project))).toBe(selected);
+	});
 
 	it.each([
 		["auto-review", "yolo", "auto-review"],

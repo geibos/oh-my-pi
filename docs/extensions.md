@@ -1734,6 +1734,14 @@ Nodes are drawn by the terminal and by Tern. Rows objects are drawn by the termi
 | `theme` from `@oh-my-pi/pi-tui/theme` | the `theme` argument, `ctx.ui.theme`, or `currentTheme()` from `@oh-my-pi/pi-tui/theme/runtime` |
 | `styledSpans`, `compactText`, `rowsText`, `formTheme`, `getSettingsListTheme` and the pi-tui component re-exports of the package root | `ansiSpans` for spans; draw the rest with nodes |
 
+## Offering an approval policy
+
+`pi.registerApprovalReviewer(handler)` offers one policy from an extension factory. Registration alone has no effect: the operator selects the exact absolute entry path via `autoReview.extension`. The approval broker still owns each request and the final decision. This is not a way to answer a mandatory dialog.
+
+The asynchronous handler receives `context` (masked evidence), `routes` (ordered model selectors), `signal`, `expiresAt` (a `performance.now()` deadline) and `complete(route, system, signal)`. Use the callback for a model assessment; it sends the original context with your policy, not new tool arguments. It permits sequential attempts in order and at most two successful assessments. A failed attempt advances the route. No credentials are returned.
+
+Return an `ExtensionReviewResult`: a model outcome (`allow`, `ask` or `deny`) with the answering route, risk and rationale, or `ask` on failure or timeout. The host checks request lifetime and keeps ownership of grants and journal entries. See [approval mode](approval-mode.md#extension-review-policy).
+
 ## Constraints and pitfalls
 
 - Session actions are unavailable during extension load; registration methods, `getFlag`, and `exec` are available.
