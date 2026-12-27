@@ -16,7 +16,7 @@
 ### Fixed
 
 - The omp-auto build checks for pending confirmation of a target or scope before local searches, and distinguishes a request for clarification from a prohibition.
-### Fixed
+
 ## [19.8.15] - 2026-12-27
 
 ### Added

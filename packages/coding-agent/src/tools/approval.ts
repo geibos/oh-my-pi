@@ -1225,6 +1225,8 @@ export interface ApprovalRequestOptions {
 	sanitizeText?: (text: string) => string;
 	/** Runs right before the host's dialog opens; not when an extension or the reviewer answered first. */
 	onDialog?: () => void;
+	/** Reject an obsolete answer before reporting it as approved. */
+	checkApproved?: () => void;
 	resolved: ResolvedApproval;
 	call?: ApprovalCall;
 }
@@ -1283,7 +1285,7 @@ export class ApprovalBroker {
 	 *
 	 * The journal's requested record marks a call waiting on a person. It is written first, except for a
 	 * request the reviewer answers, which records it once the review ends. Either way every request gets
-	 * exactly one requested and one resolved record, also when the prompt throws or the call aborts.
+	 * exactly one requested and one resolved record unless the original journal is no longer open.
 	 *
 	 * Rejects when the call is aborted, also when an answer lands in the same tick as the abort or while
 	 * `tool_approval_resolved` handlers run; in that last case the answer is already recorded.
@@ -1305,7 +1307,7 @@ export class ApprovalBroker {
 		let requested: Promise<string | undefined> | undefined;
 		const recordRequested = (): Promise<string | undefined> => {
 			// A model review may defer both records until after a session switch.
-			if (!requested && records.getSessionId() !== sessionId) return Promise.resolve(undefined);
+			if (!requested && !records.continuesSession(sessionId)) return Promise.resolve(undefined);
 			requested ??= recordToolApprovalRequested(records, {
 				approvalId: subject.approvalId,
 				toolCallId: subject.toolCallId,
@@ -1370,6 +1372,7 @@ export class ApprovalBroker {
 				if (signal?.aborted) throw new AbortError(signal);
 				announced = true;
 				outcome = await this.#settle(ui, prompt, options, requestedHandlers, review);
+				if (outcome.answer !== "deny") options.checkApproved?.();
 			} else {
 				// No prompt means nobody could read it: no UI and no approval handlers, so the call is refused.
 				outcome = { answer: "deny", by: "local" };

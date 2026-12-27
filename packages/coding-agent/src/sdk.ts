@@ -2386,7 +2386,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const contextFileFilter = <T extends { path: string }>(files: T[]): T[] =>
 		excludeAgentsMd ? withoutAgentsMd(files) : files;
 	const configuredDirs = options.additionalDirectories ?? cfgWorkspaceAdditionalDirectories.get(settings);
-	const pinnedContextFiles = options.contextFiles
+	let pinnedRules = options.rules;
+	let pinnedContextFiles = options.contextFiles
 		? contextFileFilter(options.contextFiles)
 		: options.noContextFiles
 			? []

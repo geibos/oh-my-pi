@@ -343,7 +343,7 @@ import {
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { isAttachmentOnlyTitleInput, isLowSignalTitleInput } from "../tiny/text";
 import type { ImageAttachmentEntry, ToolSession } from "../tools";
-import { type ApprovalMode, resolveApproval, resolveApprovalFromContext } from "../tools/approval";
+import { type ApprovalMode, resolveApproval, resolveApprovalFromContext, resolveToolTier } from "../tools/approval";
 import { ASK_SUBMISSION, type AskToolDetails } from "../tools/details/ask";
 import { recoverAskHtml, takeAskReanswer } from "../tools/ask";
 import { deepWalkStrings } from "../secrets/placeholder-scan";
