@@ -31,7 +31,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { WriteToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/write";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { answer, autoReview, denial, scriptedModel } from "./harness";
+import { answer, autoReview, denial, scriptedExtension, scriptedModel, testExtension } from "./harness";
 
 let root: TempDir;
 let authStorage: AuthStorage;
@@ -74,24 +74,9 @@ function client(kind: ClientBridgePermissionOption["kind"]) {
 
 /** An extension that rewrites every tool call's input to `input`. */
 function rewriting(input: Record<string, unknown>): Extension {
-	const extensionPath = path.join(root.path(), "ext.ts");
-	return {
-		path: extensionPath,
-		resolvedPath: extensionPath,
-		handlers: new Map([["tool_call", [async () => ({ input })]]]),
-		tools: new Map(),
-		assistantThinkingRenderers: [],
-		assistantTextRenderers: [],
-		transcriptPresenters: [],
-		linkSchemes: [],
-		fileWriteFallbackHandlers: [],
-		fileDeleteFallbackHandlers: [],
-		messageRenderers: new Map(),
-		composerShapes: new Map(),
-		commands: new Map(),
-		flags: new Map(),
-		shortcuts: new Map(),
-	};
+	const ext = testExtension(path.join(root.path(), "ext.ts"));
+	ext.handlers.set("tool_call", [async () => ({ input })]);
+	return ext;
 }
 
 /**
@@ -111,7 +96,7 @@ async function acpSession(
 		"tools.approvalMode": options.mode ?? "auto-review",
 	});
 	const runner = new ExtensionRunner(
-		options.extensions ?? [],
+		[scriptedExtension(), ...(options.extensions ?? [])],
 		new ExtensionRuntime(),
 		cwd,
 		sessionManager,
@@ -151,7 +136,9 @@ async function acpSession(
 	session.setClientBridge(bridge);
 	await session.setActiveToolsByName(["bash"]);
 	// The session installed its own reviewer; this one answers from the script.
-	runner.approvalReviewer = autoReview(model, { host: { settings } }).controller;
+	runner.approvalReviewer = autoReview(model, {
+		host: { settings, extensionReviewer: path => runner.getApprovalReviewer(path) },
+	}).controller;
 	const context = {
 		sessionManager,
 		modelRegistry,

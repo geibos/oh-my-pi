@@ -1,14 +1,16 @@
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import type { AutoReviewAction, AutoReviewTranscriptEntry } from "@oh-my-pi/pi-coding-agent/auto-review/context";
 import { AutoReviewController, type AutoReviewHost } from "@oh-my-pi/pi-coding-agent/auto-review/controller";
-import type {
-	AutoReviewAssessment,
-	AutoReviewCompletionRequest,
-	AutoReviewModel,
-} from "@oh-my-pi/pi-coding-agent/auto-review/reviewer";
+import type { AutoReviewCompletionRequest, AutoReviewModel } from "@oh-my-pi/pi-coding-agent/auto-review/reviewer";
+import { cfgAutoReviewExtension } from "@oh-my-pi/pi-coding-agent/auto-review/settings";
 import type { AutoReviewEvent, AutoReviewModelStatus } from "@oh-my-pi/pi-coding-agent/auto-review/types";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ExtensionFormDialogResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import type {
+	Extension,
+	ExtensionApprovalReviewer,
+	ExtensionFormDialogResult,
+	ExtensionReviewResult,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { AskTool } from "@oh-my-pi/pi-coding-agent/tools/ask";
 
@@ -28,28 +30,62 @@ export function scriptedModel(
 	return {
 		requests,
 		status: () => status,
-		async complete(request, signal) {
+		async completeRoute(route, request, signal) {
 			requests.push(request);
-			return { text: typeof reply === "string" ? reply : await reply(request, signal), model: "test/reviewer" };
+			return { text: typeof reply === "string" ? reply : await reply(request, signal), model: route };
 		},
 	};
 }
 
-/** The reviewer's assessment of a routine call, with selected fields overridden. */
-export function answer(fields: Partial<AutoReviewAssessment> = {}) {
+type ScriptedVerdict = Omit<Extract<ExtensionReviewResult, { source: "model" }>, "model">;
+
+export function answer(fields: Partial<ScriptedVerdict> = {}): string {
 	return JSON.stringify({
-		effect: "Builds the project.",
-		injection: false,
-		risk_level: "low",
-		user_authorization: "low",
+		outcome: "allow",
+		source: "model",
+		risk: "low",
 		rationale: "Routine.",
 		...fields,
-	} satisfies AutoReviewAssessment);
+	} satisfies ScriptedVerdict);
 }
 
-/** The reviewer's assessment of a call it stops. A model that always gives it is asked twice per call. */
 export function denial(rationale = "No."): string {
-	return answer({ risk_level: "high", user_authorization: "unknown", rationale });
+	return answer({ outcome: "deny", risk: "high", authorization: "unknown", rationale });
+}
+
+export const scriptedPolicyPath = import.meta.path;
+
+/** One completion supplies the verdict verbatim. The host validates it against the answering route. */
+export const scriptedReviewer: ExtensionApprovalReviewer = async ({ routes, complete, signal }) => {
+	const model = routes[0]!;
+	const verdict: ScriptedVerdict = JSON.parse(await complete(model, "", signal));
+	return { ...verdict, model };
+};
+
+export function testExtension(path: string): Extension {
+	return {
+		path,
+		resolvedPath: path,
+		handlers: new Map(),
+		tools: new Map(),
+		assistantThinkingRenderers: [],
+		assistantTextRenderers: [],
+		transcriptPresenters: [],
+		linkSchemes: [],
+		fileWriteFallbackHandlers: [],
+		fileDeleteFallbackHandlers: [],
+		messageRenderers: new Map(),
+		composerShapes: new Map(),
+		commands: new Map(),
+		flags: new Map(),
+		shortcuts: new Map(),
+	};
+}
+
+export function scriptedExtension(): Extension {
+	const extension = testExtension(scriptedPolicyPath);
+	extension.approvalReviewer = scriptedReviewer;
+	return extension;
 }
 
 /** The conversation a reviewer was shown, one entry for each line between the markers. */
@@ -117,7 +153,12 @@ export function autoReview(
 	model: AutoReviewModel,
 	options: { settings?: Record<string, unknown>; host?: Partial<AutoReviewHost> } = {},
 ): TestAutoReview {
-	const settings = Settings.isolated({ "tools.approvalMode": "auto-review", ...options.settings });
+	const settings =
+		options.host?.settings ?? Settings.isolated({ "tools.approvalMode": "auto-review", ...options.settings });
+	if (!cfgAutoReviewExtension.isConfigured(settings)) {
+		const selection = options.settings?.["autoReview.extension"];
+		cfgAutoReviewExtension.override(settings, typeof selection === "string" ? selection : scriptedPolicyPath);
+	}
 	const state: TestAutoReview = {
 		controller: undefined as never,
 		settings,
@@ -136,6 +177,7 @@ export function autoReview(
 		delegation: () => undefined,
 		redact: text => text,
 		model,
+		extensionReviewer: path => (path === scriptedPolicyPath ? scriptedReviewer : undefined),
 		emit: event => void state.events.push(event),
 		tellAgent: text => void state.told.push(text),
 		...options.host,

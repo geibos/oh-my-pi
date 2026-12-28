@@ -360,7 +360,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		const policyPath =
 			approvalMode === "auto-review" && approvalSettings && autoReviewOperator.extension.get(approvalSettings);
 		const policy = policyPath && this.runner.getApprovalReviewer(policyPath);
-		const guardReview = hasFinalGate || !!policyPath;
+		const guardReview = hasFinalGate || approvalMode === "auto-review";
 		const generation = guardReview ? approvalSettings?.approvalGeneration : undefined;
 		// `always-ask-cached` grants for this conversation, shared by the pre-check, the full gate,
 		// and the record after an approval.
@@ -493,7 +493,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			context,
 		);
 		// Writes and scoped file reads can contradict the user's instructions even inside the workspace.
-		if (guardReview && approvalMode === "auto-review" && resolved.source === "mode" && resolved.policy === "allow") {
+		if (approvalMode === "auto-review" && resolved.source === "mode" && resolved.policy === "allow") {
 			if (
 				resolved.tier === "write" ||
 				(resolved.tier === "read" &&
@@ -643,9 +643,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 								approvalMode,
 								safetyChecks,
 							},
-							answerable:
-								!(guardReview && approvalMode === "auto-review") &&
-								extensionAnswerable(resolved, { hasUI, safetyChecks }),
+							answerable: extensionAnswerable(resolved, { hasUI, safetyChecks }),
 							resolved,
 							call: {
 								args: observableArgs,

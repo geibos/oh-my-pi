@@ -1,12 +1,10 @@
 import { describe, expect, it, vi } from "bun:test";
 import type { AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { AutoReviewModel } from "@oh-my-pi/pi-coding-agent/auto-review/reviewer";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { EvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval";
 import { invokeEvalPrelude } from "@oh-my-pi/pi-coding-agent/eval";
 import { obfuscateToolArguments } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ApprovalBroker } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { answer, autoReview, denial, scriptedModel } from "./harness";
@@ -38,24 +36,23 @@ function call(
 		approval,
 		invoke,
 	};
-	const reviewer = autoReview(model).controller;
-	const journal = SessionManager.inMemory();
+	const { controller, settings, session: journal } = autoReview(model);
 	const broker = new ApprovalBroker({
 		hasHandlers: () => false,
 		emit: async () => {},
 		records: () => journal,
-		reviewer: () => reviewer,
+		reviewer: () => controller,
 	});
 	const session: ToolSession = {
 		cwd: "/tmp",
 		hasUI: false,
 		getSessionFile: () => null,
 		getSessionSpawns: () => null,
-		settings: Settings.isolated(),
+		settings,
 		getEvalPreludes: () => [definition],
 	};
 	const context = {
-		settings: Settings.isolated({ "tools.approvalMode": "auto-review" }),
+		settings,
 		hasUI: false,
 		approvalBroker: broker,
 		toolSecrets: obfuscator && {

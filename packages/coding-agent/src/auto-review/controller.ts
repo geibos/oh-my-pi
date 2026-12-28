@@ -30,7 +30,6 @@ import {
 	autoReviewFailure,
 	autoReviewNote,
 	autoReviewRationale,
-	runAutoReview,
 } from "./reviewer";
 import { AUTO_REVIEW_DENIAL_WINDOW, autoReviewOperator } from "./settings";
 import type {
@@ -44,8 +43,7 @@ import type {
 } from "./types";
 
 type SessionIdentity = string | SessionHeader | null;
-/** undefined uses the native policy; null means a required extension is unavailable. */
-type SelectedPolicy = ExtensionApprovalReviewer | null | undefined;
+type SelectedPolicy = ExtensionApprovalReviewer | undefined;
 
 interface ReviewDeadline {
 	expiresAt: number;
@@ -173,12 +171,19 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 
 	#selectedPolicy(): SelectedPolicy {
 		const path = autoReviewOperator.extension.get(this.#host.settings);
-		return path ? (this.#host.extensionReviewer?.(path) ?? null) : undefined;
+		return path ? this.#host.extensionReviewer?.(path) : undefined;
 	}
 
 	reviewerStatus(): AutoReviewModelStatus {
-		if (this.#selectedPolicy() === null)
-			return { kind: "unavailable", reason: "selected review extension is not active" };
+		if (!this.#selectedPolicy()) {
+			const selected = autoReviewOperator.extension.get(this.#host.settings);
+			return {
+				kind: "unavailable",
+				reason: selected
+					? "selected review extension is not active"
+					: "no review extension selected (autoReview.extension)",
+			};
+		}
 		return this.#host.model.status();
 	}
 
@@ -303,7 +308,7 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 	/** No verdict, grant, denial or cache state from a shadow review enters the execution gate. */
 	async shadow(action: AutoReviewAction, signal: AbortSignal): Promise<AutoReviewVerdict> {
 		const started = performance.now();
-		const status = this.#host.model.status();
+		const status = this.reviewerStatus();
 		const timeout = reviewDeadline(this.#host.settings);
 		const input = buildAutoReviewInput(this.#sources(status), action);
 		const judgment = await this.#consult(input.context, status, timeout, this.#selectedPolicy(), signal);
@@ -506,35 +511,28 @@ export class AutoReviewController implements AutoReviewStateView, ApprovalReview
 	): Promise<AutoReviewJudgment> {
 		const { model, settings } = this.#host;
 		if (status.kind === "unavailable") return autoReviewFailure({ kind: "no-model", reason: status.reason });
-		if (policy === null) return autoReviewFailure({ kind: "invalid" });
+		if (!policy) return autoReviewFailure({ kind: "changed" });
 		const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
+		const session = this.#host.sessionId();
 		try {
-			if (policy) {
-				const session = this.#host.sessionId();
-				return await untilAborted(deadline, () =>
-					runExtensionReview(
-						policy,
-						model,
-						status.chain ?? [status.model],
-						context,
-						deadline,
-						expiresAt,
-						() => session === this.#host.sessionId() && policy === this.#selectedPolicy(),
-					),
-				);
-			}
-			// Raced against the deadline too, so a model that ignores its signal cannot hold the call.
-			return await untilAborted(deadline, () => runAutoReview(model, context, deadline, expiresAt));
+			return await untilAborted(deadline, () =>
+				runExtensionReview(
+					policy,
+					model,
+					status.chain ?? [status.model],
+					context,
+					deadline,
+					expiresAt,
+					() => session === this.#host.sessionId() && policy === this.#selectedPolicy(),
+				),
+			);
 		} catch (error) {
 			if (signal?.aborted) throw error;
 			if (timeout.aborted || performance.now() >= expiresAt) {
 				const seconds = Math.round(autoReviewOperator.timeoutMs.get(settings) / 1000);
 				return autoReviewFailure({ kind: "timeout", seconds }, status.model);
 			}
-			if (policy) return autoReviewFailure({ kind: "invalid" }, status.model);
-			const reason = error instanceof Error ? error.message : String(error);
-			logger.warn("auto review failed", { error: reason });
-			return autoReviewFailure({ kind: "model-error", reason }, status.model);
+			return autoReviewFailure({ kind: "invalid" }, status.model);
 		}
 	}
 

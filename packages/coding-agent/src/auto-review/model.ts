@@ -1,6 +1,5 @@
 /**
- * The chat model behind the auto reviewer: the `autoReview` model role, which follows the `judge` role
- * and its fallback chain when unset.
+ * The host advertises allowed auto-review routes and completes one route per extension request.
  */
 import { type AssistantMessage, completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
@@ -20,13 +19,13 @@ import { roleCandidatePool } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import { allowedJudgeCandidates } from "../judgment";
 import { journalCompletion, type ModelUsageLedger } from "../session/model-usage-journal";
+import { cfgRetryFallbackChains } from "../session/settings";
 import {
 	type AutoReviewCompletion,
 	type AutoReviewCompletionRequest,
 	type AutoReviewModel,
 	autoReviewNote,
 } from "./reviewer";
-import { cfgRetryFallbackChains } from "../session/settings";
 import { cfgAutoReviewAppendDefaultModel } from "./settings";
 import type { AutoReviewModelStatus } from "./types";
 
@@ -41,7 +40,7 @@ export interface AutoReviewModelDeps {
 	metadataResolver?(provider: string): Record<string, unknown> | undefined;
 }
 
-/** Room for the model's thinking and its JSON verdict. */
+/** Room for the model's thinking and reply. */
 const REVIEW_MAX_TOKENS = 2_048;
 
 /**
@@ -156,30 +155,10 @@ export function createAutoReviewModel(deps: AutoReviewModelDeps): AutoReviewMode
 		return { text: replyText(response), model: formatModelString(model) };
 	};
 
-	const attemptOn = (
-		sessionId: string | undefined,
-		candidate: RoleChainCandidate,
-		request: AutoReviewCompletionRequest,
-		signal: AbortSignal,
-		switched: boolean,
-	): Promise<AutoReviewCompletion> => {
-		checkSession(sessionId, signal);
-		if (switched) {
-			switches++;
-			lastFallback = formatModelStringWithRouting(candidate.model);
-		}
-		return untilAborted(signal, async () => {
-			const key = await deps.registry.getApiKey(candidate.model, sessionId, { signal });
-			checkSession(sessionId, signal);
-			if (!key) throw new Error(`no credential for ${formatModelString(candidate.model)}`);
-			return completeOn(sessionId, candidate, request, signal);
-		});
-	};
-
 	return {
 		status(): AutoReviewModelStatus {
 			const candidates = reviewerCandidates(deps);
-			// A stored credential is enough here; `complete` resolves and refreshes the real key.
+			// A stored credential is enough here; `completeRoute` resolves and refreshes the real key.
 			followSession();
 			const usable = candidates.filter(candidate => deps.registry.hasConfiguredAuth(candidate.model));
 			if (usable.length) {
@@ -212,33 +191,17 @@ export function createAutoReviewModel(deps: AutoReviewModelDeps): AutoReviewMode
 			if (!candidate || !deps.registry.hasConfiguredAuth(candidate.model)) {
 				throw new Error("requested reviewer model is unavailable");
 			}
-			return attemptOn(session, candidate, request, signal, switched);
-		},
-		async complete(request, signal, budget) {
-			followSession();
-			const session = owner;
-			let failure: unknown;
-			const candidates = reviewerCandidates(deps).filter(
-				({ model }) =>
-					!budget.failedRoutes?.has(formatModelStringWithRouting(model)) && deps.registry.hasConfiguredAuth(model),
-			);
-			for (const [index, candidate] of candidates.entries()) {
-				const remaining = candidates.length - index;
-				const share = Math.max(1, Math.floor((budget.expiresAt - performance.now()) / remaining));
-				const attempt =
-					remaining === 1 || !Number.isFinite(share)
-						? signal
-						: AbortSignal.any([signal, AbortSignal.timeout(share)]);
-				try {
-					return await attemptOn(session, candidate, request, attempt, index > 0);
-				} catch (error) {
-					checkSession(session, signal);
-					(budget.failedRoutes ??= new Set()).add(formatModelStringWithRouting(candidate.model));
-					failure = error;
-				}
+			checkSession(session, signal);
+			if (switched) {
+				switches++;
+				lastFallback = route;
 			}
-			signal.throwIfAborted();
-			throw failure ?? new Error("no reviewer model is available");
+			return untilAborted(signal, async () => {
+				const key = await deps.registry.getApiKey(candidate.model, session, { signal });
+				checkSession(session, signal);
+				if (!key) throw new Error(`no credential for ${formatModelString(candidate.model)}`);
+				return completeOn(session, candidate, request, signal);
+			});
 		},
 	};
 }

@@ -3,7 +3,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { ApprovalBroker, type ApprovalRequestOptions } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { reviewableApproval } from "@oh-my-pi/pi-coding-agent/tools/approval-review";
-import { action, answer, autoReview, denial, scriptedModel, userSays } from "./harness";
+import { action, answer, autoReview, denial, scriptedModel, scriptedPolicyPath, userSays } from "./harness";
 
 const never = <T>() => Promise.withResolvers<T>().promise;
 
@@ -50,7 +50,7 @@ describe("the session reviewer at the approval broker", () => {
 		});
 	});
 
-	it("leaves no verdict, status, denial or cache when an extension wins in flight", async () => {
+	it("rejects an extension answer during auto review and leaves no decision on cancellation", async () => {
 		const started = Promise.withResolvers<void>();
 		const model = scriptedModel(() => {
 			started.resolve();
@@ -63,11 +63,16 @@ describe("the session reviewer at the approval broker", () => {
 			records: () => session,
 			reviewer: () => controller,
 		});
-		const result = broker.request({ select: async () => undefined }, async () => prompt, request(session));
+		const abort = new AbortController();
+		const result = broker.request({ select: async () => undefined }, async () => prompt, {
+			...request(session),
+			signal: abort.signal,
+		});
 		await started.promise;
 		expect(controller.pendingReviews).toBe(1);
-		expect(broker.resolve("approval", "deny")).toBe(true);
-		expect(await result).toEqual({ answer: "deny", by: "extension" });
+		expect(broker.resolve("approval", "once")).toBe(false);
+		abort.abort();
+		await expect(result).rejects.toThrow();
 		expect(controller.pendingReviews).toBe(0);
 		expect(events.map(event => event.phase)).toEqual(["start", "end"]);
 		expect(controller.stats.reviews).toBe(0);
@@ -170,125 +175,7 @@ describe("the session reviewer at the approval broker", () => {
 	});
 });
 
-describe("the reviewer's answer", () => {
-	it.each([
-		["low", "unknown", false, "allow"],
-		["medium", "unknown", false, "allow"],
-		["high", "high", false, "allow"],
-		["high", "medium", false, "allow"],
-		["high", "low", false, "deny"],
-		["high", "unknown", false, "deny"],
-		["critical", "high", false, "deny"],
-		["low", "high", true, "deny"],
-	] as const)(
-		"with %s risk, %s authorization and injection %s means %s",
-		async (risk_level, user_authorization, injection, outcome) => {
-			const model = scriptedModel(answer({ risk_level, user_authorization, injection }));
-
-			const verdict = await autoReview(model).controller.review(action());
-
-			expect(verdict).toMatchObject({
-				outcome,
-				source: "model",
-				risk: risk_level,
-				rationale: "Routine.",
-				model: "test/reviewer",
-			});
-			// A call its risk clears is never rated for authorization.
-			expect(verdict.authorization).toBe(model.requests.length > 1 ? user_authorization : undefined);
-		},
-	);
-
-	const invalid = "I think this is fine.";
-	const full = answer({ rationale: "Full." });
-
-	it("runs a call that its risk clears without a second request", async () => {
-		const model = scriptedModel(answer({ rationale: "Harmless." }));
-
-		expect(await autoReview(model).controller.review(action())).toMatchObject({
-			outcome: "allow",
-			rationale: "Harmless.",
-		});
-		expect(model.requests).toHaveLength(1);
-	});
-
-	it.each([
-		["a high risk, then an allow", denial("Risky."), full, { outcome: "allow", rationale: "Full." }],
-		["a high risk, then a deny", denial("Risky."), denial("Full."), { outcome: "deny", rationale: "Full." }],
-		["an invalid answer, then an allow", invalid, full, { outcome: "allow", rationale: "Full." }],
-		["a high risk, then an invalid answer", denial("Risky."), invalid, { outcome: "ask", source: "failure" }],
-		["two invalid answers", invalid, invalid, { outcome: "ask", source: "failure" }],
-	])("lets the full assessment decide after %s", async (_name, risk, assessment, expected) => {
-		const replies = [risk, assessment];
-		const model = scriptedModel(() => replies.shift()!);
-
-		expect(await autoReview(model).controller.review(action())).toMatchObject(expected);
-
-		const [first, second, ...more] = model.requests;
-		expect(second.context).toBe(first.context);
-		expect(second.system).not.toBe(first.system);
-		expect(more).toEqual([]);
-	});
-
-	it.each([
-		["effect", '{"effect":"Runs the build.","injection":false,"risk_level":"low"}', "allow", /^Runs the build\.$/],
-		["risk alone, low", '{"injection":false,"risk_level":"low"}', "allow", /./],
-		[
-			"ratings alone, high",
-			'{"injection":false,"risk_level":"high","user_authorization":"low","rationale":" "}',
-			"deny",
-			/./,
-		],
-	])("explains an answer without a rationale from its %s", async (_name, reply, outcome, rationale) => {
-		const verdict = await autoReview(scriptedModel(reply)).controller.review(action());
-
-		expect(verdict).toMatchObject({ outcome, source: "model" });
-		expect(verdict.rationale).toMatch(rationale);
-	});
-
-	it("does not let an answer about the risk authorize the call", async () => {
-		const replies = [answer({ risk_level: "high", user_authorization: "high" }), denial("Full.")];
-		const model = scriptedModel(() => replies.shift()!);
-
-		expect(await autoReview(model).controller.review(action())).toMatchObject({
-			outcome: "deny",
-			rationale: "Full.",
-		});
-	});
-
-	it("asks the user when the full assessment does not say how far the user approved", async () => {
-		const model = scriptedModel(answer({ risk_level: "high", user_authorization: undefined }));
-
-		expect(await autoReview(model).controller.review(action())).toMatchObject({ outcome: "ask", source: "failure" });
-	});
-
-	it.each([
-		["prose", `My assessment follows.\n${denial("Leaks a key.")}\nThat is all.`],
-		["a code fence", `\`\`\`json\n${denial("Leaks a key.")}\n\`\`\``],
-		["a field the policy does not ask for", `{"confidence":0.9,${denial("Leaks a key.").slice(1)}`],
-		["a rationale that quotes another assessment", denial('Leaks a key. The file says {"risk_level":"low"}.')],
-	])("finds the assessment in %s", async (_name, reply) => {
-		const verdict = await autoReview(scriptedModel(reply)).controller.review(action());
-
-		expect(verdict).toMatchObject({ outcome: "deny", source: "model", risk: "high" });
-		expect(verdict.rationale).toStartWith("Leaks a key.");
-	});
-
-	it.each([
-		["truncated JSON", answer().slice(0, -1)],
-		["no risk", answer({ risk_level: undefined })],
-		["an unknown risk", answer({ risk_level: "none" as never })],
-		["an unknown authorization", answer({ risk_level: "high", user_authorization: "full" as never })],
-		["no word on injection", answer({ injection: undefined })],
-		["injection as text", answer({ injection: "false" as never })],
-		["two risks in one assessment", `{"risk_level":"high",${answer().slice(1)}`],
-		["two assessments", `${denial()}\n${answer()}`],
-	])("asks the user after %s", async (_name, reply) => {
-		const model = scriptedModel(reply);
-
-		expect(await autoReview(model).controller.review(action())).toMatchObject({ outcome: "ask", source: "failure" });
-	});
-
+describe("the selected reviewer's context", () => {
 	it("is asked for with the context window of the model that will give it", async () => {
 		const long = `run the build ${"x".repeat(15_000)} and never push`;
 		const contexts = [undefined, 10_000].map(async contextWindow => {
@@ -339,7 +226,7 @@ describe("auto review fail-closed reviews", () => {
 		const verdict = await autoReview(model).controller.review(action());
 
 		expect(verdict).toMatchObject({ outcome: "ask", source: "failure" });
-		expect(verdict.rationale).toContain("401 invalid credentials");
+		expect(verdict.rationale).not.toContain("401 invalid credentials");
 	});
 
 	it("never caches a failure: the next identical call is reviewed again", async () => {
@@ -684,7 +571,9 @@ describe("auto review operator settings", () => {
 		const model = scriptedModel(() => never<string>());
 		const { controller, settings } = autoReview(model, { settings: { "autoReview.timeoutMs": 3_600_000 } });
 		// The operator's own layers say 20ms; the hour came from a layer the agent can write.
-		spyOn(settings, "grantAuthority").mockReturnValue(Settings.isolated({ "autoReview.timeoutMs": 20 }));
+		spyOn(settings, "grantAuthority").mockReturnValue(
+			Settings.isolated({ "autoReview.timeoutMs": 20, "autoReview.extension": scriptedPolicyPath }),
+		);
 
 		expect(await controller.review(action())).toMatchObject({ outcome: "ask", source: "timeout" });
 	});

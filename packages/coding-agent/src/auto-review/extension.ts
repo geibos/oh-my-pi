@@ -58,14 +58,7 @@ export async function runExtensionReview(
 					answers--;
 					answered = undefined;
 				}
-				if (
-					pending ||
-					answers >= 2 ||
-					!route ||
-					route !== routes[index] ||
-					typeof system !== "string" ||
-					!model.completeRoute
-				) {
+				if (pending || answers >= 2 || !route || route !== routes[index] || typeof system !== "string") {
 					throw new Error("Invalid review attempt");
 				}
 				const combined = AbortSignal.any([active, attempt]);

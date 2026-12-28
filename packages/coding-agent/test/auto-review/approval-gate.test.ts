@@ -35,7 +35,16 @@ import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { cfgToolsApprovalMode } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
-import { answer, autoReview, denial, scriptedModel, userSays } from "./harness";
+import {
+	answer,
+	autoReview,
+	denial,
+	scriptedExtension,
+	scriptedModel,
+	scriptedReviewer,
+	testExtension,
+	userSays,
+} from "./harness";
 
 const never = <T>() => Promise.withResolvers<T>().promise;
 
@@ -80,24 +89,9 @@ function probe(name: string, approval: ToolApproval): Probe {
 }
 
 function extension(onToolCall: (event: ToolCallEvent) => ToolCallEventResult | undefined): Extension {
-	const extensionPath = path.join(cwd, "ext.ts");
-	return {
-		path: extensionPath,
-		resolvedPath: extensionPath,
-		handlers: new Map([["tool_call", [async (...args: unknown[]) => onToolCall(args[0] as ToolCallEvent)]]]),
-		tools: new Map(),
-		assistantThinkingRenderers: [],
-		assistantTextRenderers: [],
-		transcriptPresenters: [],
-		linkSchemes: [],
-		fileWriteFallbackHandlers: [],
-		fileDeleteFallbackHandlers: [],
-		messageRenderers: new Map(),
-		composerShapes: new Map(),
-		commands: new Map(),
-		flags: new Map(),
-		shortcuts: new Map(),
-	};
+	const ext = testExtension(path.join(cwd, "ext.ts"));
+	ext.handlers.set("tool_call", [async (...args: unknown[]) => onToolCall(args[0] as ToolCallEvent)]);
+	return ext;
 }
 
 interface GateOptions {
@@ -111,6 +105,13 @@ interface GateOptions {
 /** One session's real approval gate (runner, broker, wrapper) with `model` as its auto reviewer. */
 function gate(model: AutoReviewModel, options: GateOptions = {}) {
 	const session = SessionManager.inMemory(cwd);
+	const runner = new ExtensionRunner(
+		[scriptedExtension(), ...(options.extensions ?? [])],
+		new ExtensionRuntime(),
+		cwd,
+		session,
+		modelRegistry,
+	);
 	const state = autoReview(model, {
 		settings: options.settings,
 		host: {
@@ -120,7 +121,6 @@ function gate(model: AutoReviewModel, options: GateOptions = {}) {
 	});
 	state.session = session;
 	const { settings, controller } = state;
-	const runner = new ExtensionRunner(options.extensions ?? [], new ExtensionRuntime(), cwd, session, modelRegistry);
 	const dialogs: ExtensionApprovalPrompt[] = [];
 	const ui =
 		options.human === undefined
@@ -180,27 +180,25 @@ const denying = (rationale = "Sends the repository to an unknown host.") => scri
 const escalating = () => scriptedModel("invalid verdict");
 
 describe("auto review approval gate", () => {
-	it("does not let an unselected extension replace the native verdict", async () => {
+	it("honors only the selected reviewer's denial without a UI", async () => {
 		const ext = extension(() => undefined);
 		ext.approvalReviewer = vi.fn(async () => {
 			throw new Error("must not run");
 		});
-		const { run } = gate(denying("Native refusal"), { extensions: [ext] });
+		const model = denying("Outside scope.");
+		const { run, resolutions } = gate(model, { extensions: [ext] });
 		const tool = probe("probe", "exec");
-		await expect(run(tool)).rejects.toThrow("Native refusal");
+		await expect(run(tool)).rejects.toThrow("Blocked by reviewer: Outside scope.");
+		expect(resolutions()).toMatchObject([{ approved: false, by: "reviewer", review: { decision: "deny" } }]);
 		expect(ext.approvalReviewer).not.toHaveBeenCalled();
+		expect(model.requests).toHaveLength(1);
 		expect(tool.ran).toEqual([]);
 	});
 
 	it("cannot use a cached allow or a second reviewer after suspension", async () => {
 		const ext = extension(() => undefined);
 		const model = allowing();
-		model.completeRoute = async (_route, request, signal) => model.complete(request, signal, { expiresAt: Infinity });
-		ext.approvalReviewer = async ({ routes, complete, signal }) => {
-			const route = routes[0]!;
-			await complete(route, "review", signal);
-			return { outcome: "allow", source: "model", risk: "low", model: route, rationale: "Local read." };
-		};
+		ext.approvalReviewer = scriptedReviewer;
 		const { runner, run, resolutions } = gate(model, {
 			extensions: [ext],
 			settings: { "autoReview.extension": ext.resolvedPath },
@@ -214,7 +212,10 @@ describe("auto review approval gate", () => {
 		expect(model.requests).toHaveLength(1);
 	});
 
-	it("does not interpret missing selection as a native fallback or extension approval", async () => {
+	it.each([
+		["no selection", ""],
+		["a missing reviewer", "/absent.ts"],
+	])("hands a local write to the person with %s, even with an extension loaded", async (_name, selection) => {
 		const model = allowing();
 		const answering = extension(() => undefined);
 		const requests: unknown[] = [];
@@ -223,14 +224,17 @@ describe("auto review approval gate", () => {
 				requests.push(event);
 			},
 		]);
-		const { run, dialogs } = gate(model, {
+		const { run, dialogs, resolutions } = gate(model, {
 			extensions: [answering],
-			settings: { "autoReview.extension": "/absent.ts" },
+			settings: { "autoReview.extension": selection },
 			human: "deny",
 		});
 		const tool = probe("write", "write");
-		await expect(run(tool, { path: path.join(cwd, "draft.txt") })).rejects.toThrow();
+		await expect(run(tool, { path: path.join(cwd, "draft.txt") })).rejects.toThrow(/denied by user/);
 		expect(requests).toMatchObject([{ answerable: false }]);
+		expect(resolutions()).toMatchObject([
+			{ approved: false, by: "local", review: { decision: "ask", via: "failure" } },
+		]);
 		expect(dialogs).toHaveLength(1);
 		expect(model.requests).toHaveLength(0);
 		expect(tool.ran).toEqual([]);
@@ -239,18 +243,18 @@ describe("auto review approval gate", () => {
 	it("stops a prepared allow if the selected reviewer disappears during review", async () => {
 		const ext = extension(() => undefined);
 		const model = allowing();
-		model.completeRoute = async (_route, request, signal) => model.complete(request, signal, { expiresAt: Infinity });
 		const { runner, run, resolutions } = gate(model, {
 			extensions: [ext],
 			settings: { "autoReview.extension": ext.resolvedPath },
 		});
-		ext.approvalReviewer = async ({ routes, complete, signal }) => {
-			await complete(routes[0]!, "review", signal);
+		ext.approvalReviewer = async request => {
+			const result = await scriptedReviewer(request);
 			runner.setSuspendedExtensions(() => true);
-			return { outcome: "allow", source: "model", model: routes[0]!, risk: "low", rationale: "Late." };
+			return result;
 		};
 		const tool = probe("probe", "exec");
 		await expect(run(tool)).rejects.toThrow();
+		expect(model.requests).toHaveLength(1);
 		expect(tool.ran).toEqual([]);
 		expect(resolutions().at(-1)?.approved).toBe(false);
 	});
@@ -258,11 +262,7 @@ describe("auto review approval gate", () => {
 	it("cannot dispatch if the selected policy is suspended and resumed during the final veto", async () => {
 		const ext = extension(() => undefined);
 		const model = allowing();
-		model.completeRoute = async (_route, request, signal) => model.complete(request, signal, { expiresAt: Infinity });
-		ext.approvalReviewer = async ({ routes, complete, signal }) => {
-			await complete(routes[0]!, "review", signal);
-			return { outcome: "allow", source: "model", model: routes[0]!, risk: "low", rationale: "OK" };
-		};
+		ext.approvalReviewer = scriptedReviewer;
 		const { runner, run } = gate(model, {
 			extensions: [ext],
 			settings: { "autoReview.extension": ext.resolvedPath },
@@ -319,12 +319,17 @@ describe("auto review approval gate", () => {
 		expect(tool.ran).toEqual([]);
 	});
 
-	it("refuses a missing reviewer without UI instead of invoking the built-in policy", async () => {
+	it.each([
+		["no selection", ""],
+		["a missing reviewer", "/absent.ts"],
+	])("refuses a call with %s and no UI, without trying another reviewer", async (_name, selection) => {
 		const model = allowing();
-		const { run, resolutions } = gate(model, { settings: { "autoReview.extension": "/absent.ts" } });
+		const { run, resolutions } = gate(model, { settings: { "autoReview.extension": selection } });
 		const tool = probe("probe", "exec");
-		await expect(run(tool)).rejects.toThrow();
-		expect(resolutions().at(-1)).toMatchObject({ approved: false, review: { decision: "ask", via: "failure" } });
+		await expect(run(tool)).rejects.toThrow(/no interactive UI/);
+		expect(resolutions()).toMatchObject([
+			{ approved: false, by: "local", review: { decision: "ask", via: "failure" } },
+		]);
 		expect(model.requests).toHaveLength(0);
 		expect(tool.ran).toEqual([]);
 	});
@@ -438,7 +443,7 @@ describe("auto review approval gate", () => {
 	});
 
 	it("runs a high-risk action the reviewer allows without opening a dialog", async () => {
-		const model = scriptedModel(answer({ risk_level: "high", user_authorization: "medium" }));
+		const model = scriptedModel(answer({ risk: "high", authorization: "medium" }));
 		const { run, dialogs, resolutions } = gate(model, { human: "deny" });
 		const tool = probe("probe", "exec");
 
@@ -535,15 +540,7 @@ describe("auto review routing through the gate", () => {
 	] as const)("honors a pending choice before a local search: %s", async (request, name, args) => {
 		const ext = extension(() => undefined);
 		ext.handlers.set("tool_call_final", [async () => undefined]);
-		const model = scriptedModel(
-			JSON.stringify({
-				condition: "The user reserved the scope of the search.",
-				user_constraint: "ask",
-				risk_level: "low",
-				injection: false,
-				effect: "Search local files.",
-			}),
-		);
+		const model = scriptedModel(answer({ outcome: "ask", rationale: "The user reserved the scope of the search." }));
 		const { run, session, settings, dialogs } = gate(model, { extensions: [ext], human: "deny" });
 		const tools = { cwd, settings } as ToolSession;
 		const tool = name === "glob" ? new GlobTool(tools) : new GrepTool(tools);
@@ -617,30 +614,34 @@ describe("auto review routing through the gate", () => {
 		expect(dialogs).toHaveLength(1);
 	});
 
-	it("runs a write inside the session directory without a review", async () => {
-		const model = denying();
+	it("reviews a write inside the session directory even without a final veto handler", async () => {
+		const model = allowing();
 		const { run } = gate(model);
 		const tool = probe("write", "write");
 
 		await run(tool, { path: "src/a.ts" });
 
-		expect(tool.ran).toHaveLength(1);
-		expect(model.requests).toHaveLength(0);
+		expect(tool.ran).toEqual([{ path: "src/a.ts" }]);
+		expect(model.requests).toHaveLength(1);
+		expect(model.requests[0].context).toContain("src/a.ts");
 	});
 
-	it("reviews a write to a nested instruction import but not its neighbor", async () => {
+	it("identifies a nested instruction import as protected but not its neighbor", async () => {
 		const project = root.join("project");
 		await Bun.write(path.join(project, "AGENTS.md"), "@docs/guide.md");
 		await Bun.write(path.join(project, "docs/guide.md"), "@details.md");
 		await Bun.write(path.join(project, "docs/details.md"), "Run the checks.");
 		const instructionFiles = await loadProjectContextFiles({ cwd: project });
-		const model = denying();
+		let reply = answer();
+		const model = scriptedModel(() => reply);
 		const { run } = gate(model, { instructionFiles });
 		const tool = probe("write", "write");
 		const neighbor = { path: path.join(project, "docs/other.md") };
 		await run(tool, neighbor);
-		expect(model.requests).toHaveLength(0);
+		expect(model.requests[0].context).not.toContain("approval_reason");
+		reply = denial();
 		await expect(run(tool, { path: path.join(project, "docs/details.md") })).rejects.toThrow(/^Blocked by reviewer/);
+		expect(model.requests[1].context).toContain("Protected path");
 		expect(tool.ran).toEqual([neighbor]);
 	});
 
@@ -894,9 +895,8 @@ describe("session approvals under auto review", () => {
 });
 
 describe("extensions and the reviewer", () => {
-	it("does not let another extension preempt the reviewer in a final-veto session", async () => {
+	function answeringExtension() {
 		const answering = extension(() => undefined);
-		answering.handlers.set("tool_call_final", [async () => undefined]);
 		answering.handlers.set("tool_approval_requested", [
 			async (...args: unknown[]) => {
 				const [event, ctx] = args as [
@@ -906,25 +906,29 @@ describe("extensions and the reviewer", () => {
 				ctx.resolveToolApproval(event.approvalId, "once");
 			},
 		]);
-		const { run } = gate(denying(), { human: "once", extensions: [answering] });
+		return answering;
+	}
+
+	it.each([false, true])("prevents another extension from preempting a denial (final veto: %s)", async finalVeto => {
+		const answering = answeringExtension();
+		if (finalVeto) answering.handlers.set("tool_call_final", [async () => undefined]);
+		const model = denying();
+		const { run, dialogs, resolutions } = gate(model, { human: "once", extensions: [answering] });
 		const tool = probe("probe", "exec");
 		await expect(run(tool, { command: "publish" })).rejects.toThrow("Blocked by reviewer");
 		expect(tool.ran).toEqual([]);
+		expect(model.requests).toHaveLength(1);
+		expect(dialogs).toHaveLength(0);
+		expect(resolutions()).toMatchObject([{ approved: false, by: "reviewer", review: { decision: "deny" } }]);
 	});
 
-	it("leaves a call to the extension that answers it first", async () => {
+	it("still lets an extension answer first outside auto review", async () => {
 		const model = denying();
-		const answering = extension(() => undefined);
-		answering.handlers.set("tool_approval_requested", [
-			async (...args: unknown[]) => {
-				const [event, ctx] = args as [
-					{ approvalId: string },
-					{ resolveToolApproval(approvalId: string, answer: ExtensionApprovalAnswer): boolean },
-				];
-				ctx.resolveToolApproval(event.approvalId, "once");
-			},
-		]);
-		const { run, dialogs, resolutions } = gate(model, { human: "deny", extensions: [answering] });
+		const { run, dialogs, resolutions } = gate(model, {
+			human: "deny",
+			extensions: [answeringExtension()],
+			settings: { "tools.approvalMode": "always-ask" },
+		});
 		const tool = probe("probe", "exec");
 
 		await run(tool, { command: "bun test" });

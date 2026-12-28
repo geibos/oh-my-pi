@@ -51,7 +51,14 @@ import {
 	type ToolCommandState,
 } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
-import { answer, denial, scriptedModel, submitForm } from "./auto-review/harness";
+import {
+	answer,
+	denial,
+	scriptedExtension,
+	scriptedModel,
+	scriptedPolicyPath,
+	submitForm,
+} from "./auto-review/harness";
 import { fixedAdvisorTools } from "./helpers/agent-session-setup";
 
 let tempDir: TempDir;
@@ -344,7 +351,7 @@ async function makeRunner(config: Record<string, unknown>, manager = SessionMana
 	const settings = Settings.isolated({ "compaction.enabled": false, ...config });
 	const registry = new ModelRegistry(auth, tempDir.join("models.yml"));
 	const runner = new ExtensionRunner(
-		[],
+		config["autoReview.extension"] === scriptedPolicyPath ? [scriptedExtension()] : [],
 		new ExtensionRuntime(),
 		tempDir.path(),
 		manager,
@@ -1888,7 +1895,7 @@ it("starts fresh auto reviews on /new, resume and reload, and accepts a new one-
 	const model = scriptedModel(denial("Outside scope."));
 	const factory = spyOn(autoReviewModel, "createAutoReviewModel").mockReturnValue(model);
 	cleanups.push(() => factory.mockRestore());
-	const config = { "tools.approvalMode": "auto-review" };
+	const config = { "tools.approvalMode": "auto-review", "autoReview.extension": scriptedPolicyPath };
 	const manager = SessionManager.create(tempDir.path(), tempDir.join("review-sessions"));
 	const { runner, settings } = await makeRunner(config, manager);
 	const tool = makeFakeTool("bash");
@@ -1953,7 +1960,7 @@ it.each([
 	});
 	const factory = spyOn(autoReviewModel, "createAutoReviewModel").mockReturnValue(model);
 	cleanups.push(() => factory.mockRestore());
-	const config = { "tools.approvalMode": "auto-review" };
+	const config = { "tools.approvalMode": "auto-review", "autoReview.extension": scriptedPolicyPath };
 	const { runner, manager, settings } = await makeRunner(config);
 	const tool = Object.assign(makeFakeTool("probe"), { approval: "exec" as const });
 	const wrapped = new ExtensionToolWrapper(tool, runner);

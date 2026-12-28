@@ -5,7 +5,7 @@ import { cfgAutoReviewAllow } from "@oh-my-pi/pi-coding-agent/auto-review/settin
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { autoReviewSubagentSettings, createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { cfgToolsApprovalMode } from "@oh-my-pi/pi-coding-agent/tools/settings";
-import { action, answer, autoReview, scriptedModel, submitForm, transcript, userSays } from "./harness";
+import { action, answer, autoReview, denial, scriptedModel, submitForm, transcript, userSays } from "./harness";
 
 const session = (host?: Partial<AutoReviewHost>) => autoReview(scriptedModel(answer()), { host });
 
@@ -32,7 +32,7 @@ describe("subagents under auto review", () => {
 		const inherited = child.controller.delegation();
 		const stop = "Do not run the parser tests.";
 		const model = scriptedModel(({ context }) => {
-			if (context.includes(stop)) return answer({ user_constraint: "deny" });
+			if (context.includes(stop)) return denial();
 			userSays(root.session, stop);
 			return answer();
 		});
@@ -50,9 +50,7 @@ describe("subagents under auto review", () => {
 		let rule = "Tests are allowed.";
 		const root = session({ operatorInstructions: () => rule });
 		const inherited = root.controller.delegation();
-		const model = scriptedModel(({ context }) =>
-			answer({ user_constraint: context.includes("No tests.") ? "deny" : "none" }),
-		);
+		const model = scriptedModel(({ context }) => (context.includes("No tests.") ? denial() : answer()));
 		const { controller } = autoReview(model, { host: { subagent: () => true, delegation: () => inherited } });
 		const run = action({ command: "bun test" });
 		expect((await controller.review(run)).outcome).toBe("allow");
@@ -78,7 +76,7 @@ describe("subagents under auto review", () => {
 				cfgAutoReviewAllow.override(root.settings, []);
 				return answer();
 			}
-			return answer({ user_constraint: "ask" });
+			return answer({ outcome: "ask", rationale: "Permission withdrawn." });
 		});
 		const { controller } = autoReview(model, { host: { subagent: () => true, delegation: () => inherited } });
 		expect((await controller.review(action({ command: "bun test" }))).outcome).toBe("ask");

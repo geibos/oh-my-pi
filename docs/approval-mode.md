@@ -26,7 +26,7 @@ Use `/permissions` to pick a mode for the current session, or type a mode name d
 | `always-ask`        | `read`                                                 | `write`, `exec`             |
 | `always-ask-cached` | `read` without file targets, granted files and folders | file reads, `write`, `exec` |
 | `write`             | `read`, `write`                                        | `exec`                      |
-| `auto-review`       | local reads, ordinary workspace and temp writes, and actions the reviewer allows | reviewer failures and denial limits |
+| `auto-review`       | ordinary local reads and calls allowed by the selected reviewer | missing reviewer, confirmation requests, failures and denial limits |
 | `yolo` (default)    | `read`, `write`, `exec`                                | none                        |
 
 `--approval-mode <mode>` overrides the configured mode for the session. `--auto-approve` and `--yolo` force yolo execution even when an explicit `--approval-mode` is also supplied; tool/user denies and explicit tool prompt policies still apply.
@@ -52,7 +52,7 @@ The **Remember across sessions** toggle above these answers decides where a gran
 
 ## Auto review (`auto-review`)
 
-In auto review, a second model checks each risky tool call before it runs. It stops serious harm that you have not accepted and lets ordinary work through, so the agent can keep going without asking you about every step. Turn it on with `tools.approvalMode: auto-review`, `--approval-mode auto-review`, or `/auto-review`. The default stays `yolo`.
+In auto review, a trusted extension evaluates calls before they run. [Select a review policy](#extension-review-policy), then turn it on with `tools.approvalMode: auto-review`, `--approval-mode auto-review`, or `/auto-review`. The default stays `yolo`. Without a selected extension, reviewed calls need a person. The policy examples below describe omp-auto, not a built-in model.
 
 **It stops:**
 
@@ -67,20 +67,19 @@ The reviewer rates how much harm the call could do and how far your words cover 
 
 In this compatible build, asking to confirm a parameter (such as a folder or recipient) reserves that choice for you. The reviewer should ask before using a proposed value. A later explicit instruction to proceed with that exact choice can satisfy the checkpoint. A model can misclassify requests. Use host deny rules for hard restrictions.
 
-With the final-input extension, ordinary write-tier calls also get a review. For local file reads and searches, the host looks for common English and Russian confirmation cues in user instructions on the active branch since reset. A child inherits this hint from its parent. A match adds review, not permission: the model checks whether the condition still applies. This heuristic can miss paraphrases or cause extra reviews after the user has answered. Other extensions cannot answer prompts in this mode, and tasks stay attached to their parent.
+Ordinary write-tier calls also get a review. For local file reads and searches, the host looks for common English and Russian confirmation cues in user instructions on the active branch since reset. A child inherits this hint from its parent. A match adds review, not permission: the model checks whether the condition still applies. This heuristic can miss paraphrases or cause extra reviews after the user has answered. Other extensions cannot answer prompts in this mode, and tasks stay attached to their parent.
 
 ### Which calls are reviewed
 
 | Call | Result |
 | --- | --- |
-| Trusted local reads, such as reading a source file or searching the workspace | runs |
+| Trusted local reads, such as reading a source file or searching the workspace | runs unless a confirmation checkpoint applies |
 | Reads that can send data off the machine, such as web searches and remote URLs, and unfamiliar read tools | reviewer |
-| `write` tier, every reported target inside the session directory or the OS temp directory (a sandbox-scoped internal URL such as `local://` counts as inside), none of them a protected path | runs |
-| `write` tier with a target elsewhere, a protected path, another write-tier internal URL (`vault://`, `cfg://`), or reporting no targets (MCP tools) | reviewer |
+| `write` tier, including workspace and temporary targets | reviewer |
 | `exec` tier | reviewer |
 | an explicit tool or user policy, a restricted folder, a provider safety check | as in every other mode |
 
-The reviewer only replaces a prompt the mode raised. A tool or user `deny`, a user `tools.approval.<tool>: prompt`, a tool's own `prompt` or override (bash critical patterns, `bash.patterns` prompt rules), `tools.restrictedFolders`, provider safety checks and extension `tool_call` blocks are resolved first and never reach it; an explicit `allow` still runs without a review. It judges the arguments that will run, after any `tool_call` rewrite. An extension answering `tool_approval_requested` through `ctx.resolveToolApproval` answers before the reviewer does.
+The reviewer only replaces a prompt the mode raised. A tool or user `deny`, a user `tools.approval.<tool>: prompt`, a tool's own `prompt` or override (bash critical patterns, `bash.patterns` prompt rules), `tools.restrictedFolders`, provider safety checks and extension `tool_call` blocks are resolved first and never reach it; an explicit `allow` still runs without a review. It judges the arguments that will run, after any `tool_call` rewrite. An extension cannot use `ctx.resolveToolApproval` to preempt the reviewer or a mandatory prompt in this mode.
 
 A review has three outcomes:
 
@@ -142,7 +141,7 @@ What you said is kept first. The rest is cut to the newest entries that fit, and
 
 ### Extension review policy
 
-To replace the built-in policy, set `autoReview.extension` in your own configuration to the absolute path of a trusted, already loaded extension entry file. This does not load a file or turn on Auto Review. Check `/auto-review status` for the selected path and model chain. Remove the setting to restore the built-in reviewer.
+Set `autoReview.extension` in your own configuration to the absolute path of a trusted, already loaded extension entry file. This does not load a file or turn on Auto Review. Check `/auto-review status` for the selected path and model chain. Clearing the setting disables automatic model decisions, not the approval gate. No model is called when there is no selected policy.
 
 The extension receives masked evidence, including conversation excerpts, and controls the policy for eligible reviews. Trust its code and dependencies as you would the host. Project settings cannot select the reviewer. A missing, suspended or invalid reviewer requires a human decision; without a UI the call is refused. Restrictions, manual prompts and the final veto still apply. Shadow observations use the same policy without granting permissions.
 
@@ -172,6 +171,7 @@ An identical call can reuse a verdict within a turn if the evidence is unchanged
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
+| `autoReview.extension` | empty | Absolute path of the loaded policy extension; no implicit selection |
 | `autoReview.timeoutMs` | `60000` | Time limit of one review, both answers included; then you are asked |
 | `autoReview.maxConsecutiveDenials` | `3` | Denials in a row before reviewed calls go to you |
 | `autoReview.maxRecentDenials` | `10` | Denials among the last 50 reviews of the current turn before reviewed calls go to you (at most `50`) |

@@ -26,7 +26,7 @@ import {
 	SERVER_INSTRUCTIONS,
 	TOOL_RESULT,
 } from "./fixtures/instructions-mcp";
-import { answer, transcript } from "./auto-review/harness";
+import { answer, scriptedPolicyPath, scriptedReviewer, transcript } from "./auto-review/harness";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { bareSessionOptions } from "./helpers/sdk-bare-session";
 
@@ -148,6 +148,7 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 			"mcp.startupTimeoutMs": 0,
 			"models.offline": true,
 			"tools.approvalMode": "auto-review",
+			"autoReview.extension": scriptedPolicyPath,
 		});
 		authStorage.keys.setRuntime("openai", "operator-review-test");
 		using completion = spyOn(ai, "completeSimple").mockImplementation(async model => ({
@@ -156,16 +157,30 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 			provider: model.provider,
 		}));
 		try {
-			return await withSession({ settings, sessionManager: SessionManager.inMemory(tempDir), ...options }, session =>
-				run(session, async command => {
-					completion.mockClear();
-					await session.getToolByName("bash")!.execute(crypto.randomUUID(), { command });
-					expect(completion).toHaveBeenCalledTimes(1);
-					const [message, ...rest] = completion.mock.calls[0][1].messages;
-					expect(rest).toEqual([]);
-					if (typeof message.content !== "string") throw new Error("Expected the review to send plain text");
-					return message.content;
-				}),
+			return await withSession(
+				{
+					settings,
+					sessionManager: SessionManager.inMemory(tempDir),
+					preloadedPreparedExtensions: [
+						{
+							path: scriptedPolicyPath,
+							resolvedPath: scriptedPolicyPath,
+							factory: pi => pi.registerApprovalReviewer(scriptedReviewer),
+							error: null,
+						},
+					],
+					...options,
+				},
+				session =>
+					run(session, async command => {
+						completion.mockClear();
+						await session.getToolByName("bash")!.execute(crypto.randomUUID(), { command });
+						expect(completion).toHaveBeenCalledTimes(1);
+						const [message, ...rest] = completion.mock.calls[0][1].messages;
+						expect(rest).toEqual([]);
+						if (typeof message.content !== "string") throw new Error("Expected the review to send plain text");
+						return message.content;
+					}),
 			);
 		} finally {
 			authStorage.keys.removeRuntime("openai");

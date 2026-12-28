@@ -75,6 +75,35 @@ describe("eval prelude host invocation", () => {
 		expect(invoke).not.toHaveBeenCalled();
 	});
 
+	it("does not let an extension answer a missing auto reviewer’s prelude prompt", async () => {
+		const journal = SessionManager.inMemory();
+		const { definition, invoke } = prelude({ approval: "exec" });
+		const attempts: boolean[] = [];
+		const broker = new ApprovalBroker({
+			hasHandlers: () => true,
+			records: () => journal,
+			emit: async event => {
+				if (event.type === "tool_approval_requested") {
+					attempts.push(event.answerable, broker.resolve(event.approvalId, "once"));
+				}
+			},
+		});
+		const select = vi.fn(async () => "Deny");
+		const context = {
+			settings: Settings.isolated({ "tools.approvalMode": "auto-review" }),
+			hasUI: true,
+			ui: { select },
+			approvalBroker: broker,
+		} as unknown as AgentToolContext;
+		const session = makeSession(() => [definition]);
+		await expect(invokeEvalPrelude("probe", {}, { session, toolCallId: "eval", context })).rejects.toThrow(
+			/denied by user/,
+		);
+		expect(attempts).toEqual([false, false]);
+		expect(select).toHaveBeenCalledTimes(1);
+		expect(invoke).not.toHaveBeenCalled();
+	});
+
 	it("reports a prompted call through the session's broker, as events and journal records, and lets an extension answer it", async () => {
 		const { definition, invoke } = prelude({ approval: "exec" });
 		const journal = SessionManager.inMemory();

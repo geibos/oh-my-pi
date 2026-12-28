@@ -1408,7 +1408,8 @@ export class ApprovalBroker {
 		review: PendingReview | undefined,
 	): Promise<ApprovalOutcome> {
 		const { subject, signal, resolved } = options;
-		const answerable = options.answerable && ui !== undefined;
+		// Includes nested Eval preludes. Only the selected reviewer or a person may settle auto review.
+		const answerable = subject.approvalMode !== "auto-review" && options.answerable && ui !== undefined;
 		const call = review?.request.call;
 		const { promise, resolve, reject } = Promise.withResolvers<ApprovalOutcome>();
 		const dialog = new AbortController();

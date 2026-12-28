@@ -39,7 +39,7 @@ export const cfgAutoReviewExtension = register({
 		tab: "interaction",
 		group: "Approvals",
 		label: "Auto Review Extension",
-		description: "Absolute path of the loaded extension that reviews calls. Empty uses the built-in reviewer.",
+		description: "Absolute path of a trusted loaded extension. Without one, calls requiring review need a person.",
 		condition: "autoReviewRulesNotProject",
 	},
 });
